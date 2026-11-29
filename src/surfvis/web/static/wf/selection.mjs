@@ -143,9 +143,14 @@ export function confirmLabel(dry) {
   const n = (v) => v.toLocaleString("en-US");
   const on = dry.correlations?.length ? ` on ${dry.correlations.join(", ")}` : "";
   const over = dry.baselines > 1 ? ` · ${n(dry.baselines)} baselines` : "";
-  if (dry.newly_flagged === null) return `Flag up to ${n(dry.cells)} cells${on}${over}`;
-  if (!dry.newly_flagged) return `Nothing new to flag (${n(dry.cells)} selected, all flagged already)${over}`;
-  return `Flag ${n(dry.newly_flagged)} new cells (${n(dry.cells)} selected)${on}${over}`;
+  if (dry.action === "unflag") {
+    if (dry.changes === null) return `Unflag up to ${n(dry.cells)} cells${on}${over}`;
+    if (!dry.changes) return `Nothing to unflag (${n(dry.cells)} selected, none flagged)${over}`;
+    return `Unflag ${n(dry.changes)} flagged cells (${n(dry.cells)} selected)${on}${over}`;
+  }
+  if (dry.changes === null) return `Flag up to ${n(dry.cells)} cells${on}${over}`;
+  if (!dry.changes) return `Nothing new to flag (${n(dry.cells)} selected, all flagged already)${over}`;
+  return `Flag ${n(dry.changes)} new cells (${n(dry.cells)} selected)${on}${over}`;
 }
 
 // What an edit covered, in words: a baseline, an antenna's baselines or all.
@@ -158,7 +163,8 @@ function where(edit) {
 
 // The undo button's label for an edit summary from the server.
 export function undoLabel(edit) {
-  return `Undo ${where(edit)}, scan ${edit.scan}, ${edit.newly_flagged.toLocaleString("en-US")} cells`;
+  const what = edit.action === "unflag" ? "unflag of " : "";
+  return `Undo ${what}${where(edit)}, scan ${edit.scan}, ${edit.changes.toLocaleString("en-US")} cells`;
 }
 
 // Whether an edit covered the baseline a panel shows, whichever order the panel names it in.

@@ -52,13 +52,16 @@ BACKUP_CHUNK_BYTES = 256 * 2**20
 # baseline of a MeerKAT scan can cover billions, so they go in row chunks.
 CHUNK_CELLS = 2**24
 
-# A dry run reads FLAG to count the cells a selection would newly flag only
+# A dry run reads FLAG to count the cells a selection would change only
 # up to this many cells (a second or two); beyond it, as for a wide scope on
-# a large MS, it counts the cells selected and leaves ``newly_flagged`` None.
+# a large MS, it counts the cells selected and leaves ``changes`` None.
 DRY_RUN_CELLS = 2**26
 
 # Where a selection applies, besides its correlations (see GLOSSARY.md).
 SCOPES = ("baseline", "antenna", "all")
+
+# What an edit does to the cells it covers (see GLOSSARY.md).
+ACTIONS = ("flag", "unflag")
 
 # The audit log, in ``<ms>.flagversions/``: one JSON object per line for
 # every edit applied, undone or rolled back, by any session.
@@ -269,6 +272,7 @@ def _write_journal(ms: str, edit: "Edit", headers: list[str], op: str) -> None:
                 "description": edit.description,
                 "id": edit.id,
                 "op": op,
+                "action": edit.action,
             },
             meta,
         )
@@ -349,7 +353,8 @@ def _put_cells(table, edit: "Edit", on: bool) -> None:
 
     Setting turns on FLAG_ROW for the rows the edit recorded; clearing
     recomputes it for those rows from FLAG. Either is idempotent, which is
-    what lets recovery simply run the clear again.
+    what lets recovery simply run it again. A flag edit is applied by setting
+    and undone by clearing; an unflag edit the other way round (:meth:`Edit.on`).
     """
     c0, c1 = edit.chan
     chans = np.arange(c0, c1, dtype=np.int64)
@@ -408,8 +413,9 @@ def _load_edit(path: str, meta: dict) -> "Edit":
         changed=changed,
         row_set=saved["row_set"],
         cells=0,
-        newly_flagged=0,
+        changes=0,
         description=meta["description"],
+        action=meta.get("action", "flag"),
     )
 
 
@@ -431,7 +437,7 @@ def _load_old_edit(saved, meta: dict) -> "Edit":
         changed=[(0, rows.size, _pack(mask))] if rows.size else [],
         row_set=saved["row_set"],
         cells=0,
-        newly_flagged=0,
+        changes=0,
         description=meta["description"],
     )
 
@@ -557,8 +563,9 @@ def recover(ms: str) -> str | None:
     --allow-flagging`` does so at startup). If the MS no longer opens, the
     storage-manager headers saved in the journal are put back (the files as
     found are kept in the journal's ``found/``); then the interrupted edit's
-    cells are cleared, which rolls back an apply and completes an undo. Safe to
-    run again if it is itself interrupted.
+    cells are put back as they were before it was applied (cleared for a flag
+    edit, set for an unflag edit), which rolls back an apply and completes an
+    undo. Safe to run again if it is itself interrupted.
 
     Returns:
         What was done, or None when there was no journal.
@@ -603,7 +610,7 @@ def recover(ms: str) -> str | None:
     table = arcae.table(ms, readonly=False)
     try:
         headers, files = _storage_files(ms, table)
-        _put_cells(table, edit, on=False)
+        _put_cells(table, edit, on=edit.on(undo=True))
     finally:
         table.close()
     for name in files:
@@ -750,14 +757,15 @@ class Edit:
     # The selection's channel range, [start, stop): the only channels read or written.
     chan: tuple[int, int]
     ncorr: int
-    # The FLAG cells this edit turned on, over (rows, channel range,
-    # correlation), as (start, stop, packed mask) per chunk of rows. Cells
-    # already flagged are not recorded, so undo leaves them be.
+    # The FLAG cells this edit turned on (flag) or off (unflag), over (rows,
+    # channel range, correlation), as (start, stop, packed mask) per chunk of
+    # rows. Cells the action would not change are not recorded, so undo
+    # leaves them be.
     changed: list[tuple[int, int, bytes]]
-    # Positions in ``rows`` whose FLAG_ROW this edit turned on.
+    # Positions in ``rows`` whose FLAG_ROW this edit turned on (flag) or off (unflag).
     row_set: np.ndarray
     cells: int
-    newly_flagged: int
+    changes: int
     description: str
     # Where: the partition and the baseline of the panel it was drawn on.
     field: int = -1
@@ -769,6 +777,12 @@ class Edit:
     scope: str = "baseline"
     scope_antennas: tuple[str, ...] = ()
     baselines: int = 1
+    # One of ACTIONS. Journals and audit entries without one are flag edits.
+    action: str = "flag"
+
+    def on(self, undo: bool = False) -> bool:
+        """Whether applying (or, with ``undo``, undoing) this edit sets its cells."""
+        return (self.action == "flag") != undo
 
     def summary(self) -> dict:
         """What a client needs to name, find and undo this edit."""
@@ -783,11 +797,12 @@ class Edit:
             "scope_antennas": list(self.scope_antennas),
             "baselines": self.baselines,
             "cells": self.cells,
-            "newly_flagged": self.newly_flagged,
+            "changes": self.changes,
+            "action": self.action,
         }
 
 
-def _describe(scope: str, members: tuple[str, ...], field_id: int, spw: int, scan: int) -> str:
+def _describe(scope: str, members: tuple[str, ...], field_id: int, spw: int, scan: int, action: str = "flag") -> str:
     if scope == "all":
         where = "all baselines"
     elif scope == "antenna":
@@ -795,7 +810,7 @@ def _describe(scope: str, members: tuple[str, ...], field_id: int, spw: int, sca
     else:
         a, b = members
         where = f"{a} auto" if a == b else f"{a}-{b}"
-    return f"{where} field {field_id} spw {spw} scan {scan}"
+    return f"{'unflag ' if action == 'unflag' else ''}{where} field {field_id} spw {spw} scan {scan}"
 
 
 @dataclass(eq=False)  # compared and hashed by identity: one per server
@@ -886,8 +901,9 @@ class Flagger:
         scope: str = "baseline",
         antenna: str | None = None,
         product: str = "",
+        action: str = "flag",
     ) -> dict:
-        """Flag the cells inside a polygon drawn on one baseline's waterfall, over a scope.
+        """Flag or unflag the cells inside a polygon drawn on one baseline's waterfall, over a scope.
 
         Args:
             field_id: FIELD_ID.
@@ -905,11 +921,15 @@ class Flagger:
                 ``antenna``, its auto-correlation included) or ``all``.
             antenna: For the antenna scope: one of the panel's two antennas.
             product: The product the panel plotted, for the audit log.
+            action: ``flag``, or ``unflag`` to clear FLAG (and FLAG_ROW on the
+                rows the selection reaches) instead.
 
         Returns:
-            ``id`` (None for a dry run), ``cells`` selected, ``newly_flagged``
-            (selected cells that were not already flagged), ``baselines``
-            reached, and ``backup``.
+            ``id`` (None for a dry run), ``cells`` selected, ``changes``
+            (selected cells the action changes as a waterfall shows them:
+            unflagged ones for flag, flagged ones for unflag; None when a dry
+            run did not read FLAG), ``baselines`` reached, ``action`` and
+            ``backup``.
 
         Raises:
             KeyError: if the baseline has no rows in the partition.
@@ -921,8 +941,10 @@ class Flagger:
 
         if scope not in SCOPES:
             raise ValueError(f"Unknown scope {scope!r}; expected one of {', '.join(SCOPES)}")
+        if action not in ACTIONS:
+            raise ValueError(f"Unknown action {action!r}; expected one of {', '.join(ACTIONS)}")
         if not corr_idx:
-            raise ValueError("No correlations to flag")
+            raise ValueError(f"No correlations to {action}")
         if not dry_run:
             self._require_backup()
         # Another process's lock would hang the reads below as well as the
@@ -982,9 +1004,10 @@ class Flagger:
                 return {
                     "id": None,
                     "cells": ncells,
-                    "newly_flagged": None,
+                    "changes": None,
                     "baselines": nbaselines,
                     "scope": scope,
+                    "action": action,
                     "backup": self.backup,
                 }
             nnew = 0
@@ -1002,7 +1025,20 @@ class Flagger:
                     if perm is not None and fl.any():
                         cells[fl] = cells[fl][..., perm]
                     fr = flag_row[i0:i1]
-                    nnew += int((cells & ~(flag | fr[:, None, None])).sum())
+                    shown = flag | fr[:, None, None]  # what a waterfall shows as flagged
+                    if action == "unflag":
+                        nnew += int((cells & shown).sum())
+                        if dry_run:
+                            continue
+                        changed = cells & flag
+                        changed_chunks.append((i0, i1, _pack(changed)))
+                        # FLAG_ROW flags the whole row, so every row the selection
+                        # reaches loses it; undo sets it again on exactly these.
+                        cleared = np.flatnonzero(fr & cells.any(axis=(1, 2)))
+                        row_set.append(i0 + cleared)
+                        touched_any = touched_any or bool(changed.any()) or bool(cleared.size)
+                        continue
+                    nnew += int((cells & ~shown).sum())
                     if dry_run:
                         continue
                     changed = cells & ~flag
@@ -1023,17 +1059,20 @@ class Flagger:
                 table.close()
             summary = {
                 "cells": ncells,
-                "newly_flagged": nnew,
+                "changes": nnew,
                 "baselines": nbaselines,
                 "scope": scope,
+                "action": action,
                 "backup": self.backup,
             }
             if dry_run:
                 return {"id": None, **summary}
             if not touched_any:
+                if action == "unflag":
+                    raise ValueError("Nothing to unflag: no selected cell is flagged")
                 raise ValueError("Nothing new to flag: every selected cell is flagged already")
 
-            description = _describe(scope, members, field_id, spw, scan)
+            description = _describe(scope, members, field_id, spw, scan, action)
             edit = Edit(
                 id=self._next_id,
                 rows=rows,
@@ -1042,7 +1081,7 @@ class Flagger:
                 changed=changed_chunks,
                 row_set=np.concatenate(row_set) if row_set else np.zeros(0, np.int64),
                 cells=ncells,
-                newly_flagged=nnew,
+                changes=nnew,
                 description=description,
                 field=field_id,
                 spw=spw,
@@ -1051,6 +1090,7 @@ class Flagger:
                 scope=scope,
                 scope_antennas=members,
                 baselines=nbaselines,
+                action=action,
             )
             covered = np.flatnonzero(slots)
             t0, t1 = float(grid[covered[0]]), float(grid[covered[-1]])
@@ -1058,6 +1098,7 @@ class Flagger:
             entry = log_entry(
                 "apply",
                 id=edit.id,
+                action=action,
                 description=description,
                 ms=os.path.abspath(self.ms),
                 backup=self.backup,
@@ -1078,14 +1119,14 @@ class Flagger:
                 times_mjd=[t0, t1],
                 freqs_hz=[float(freqs[c0]), float(freqs[c1 - 1])],
                 cells=ncells,
-                newly_flagged=nnew,
+                changes=nnew,
             )
-            self._write(edit, on=True, entry=entry)
+            self._write(edit, undo=False, entry=entry)
             self._record(edit)
             return {**edit.summary(), **summary}
 
-    def _write(self, edit: Edit, on: bool, entry: dict | None = None) -> None:
-        """Set or clear an edit's cells, journalled; on failure, put the MS back as it was before the edit.
+    def _write(self, edit: Edit, undo: bool, entry: dict | None = None) -> None:
+        """Apply or undo an edit's cells, journalled; on failure, put the MS back as it was before the edit.
 
         The journal is on disk before the first byte of the MS changes and is
         retired only once the storage managers' files are fsynced, so from a
@@ -1112,13 +1153,13 @@ class Flagger:
             table = arcae.table(self.ms, readonly=False)
             try:
                 headers, files = _storage_files(self.ms, table)
-                _write_journal(self.ms, edit, headers, "apply" if on else "undo")
+                _write_journal(self.ms, edit, headers, "undo" if undo else "apply")
             except BaseException:
                 table.close()
                 raise
             try:
                 try:
-                    _put_cells(table, edit, on)
+                    _put_cells(table, edit, edit.on(undo))
                 finally:
                     table.close()
                 for name in files:
@@ -1133,7 +1174,7 @@ class Flagger:
             except BaseException as exc:
                 self._put_back(exc)
                 if self.broken is None:
-                    exc.rolled_back = True  # the edit's cells are clear
+                    exc.rolled_back = True  # the edit's cells are as before it was applied
                 raise
 
     def _put_back(self, exc: BaseException) -> None:
@@ -1153,11 +1194,11 @@ class Flagger:
         self.edits.append(edit)
 
     def undo(self, edit_id: int | None = None) -> Edit | None:
-        """Clear the cells the most recent edit set. None if there is nothing to undo.
+        """Revert the most recent edit's cells. None if there is nothing to undo.
 
-        Reads the rows as they are now and clears only the recorded cells, so
+        Reads the rows as they are now and changes only the recorded cells, so
         flags written since by anything else survive. FLAG_ROW is recomputed
-        only for rows this edit flagged.
+        (flag) or set again (unflag) only on the rows this edit changed it on.
 
         Args:
             edit_id: The edit the caller means to undo. The stack is shared by
@@ -1176,12 +1217,12 @@ class Flagger:
             if edit_id is not None and edit_id != edit.id:
                 raise StaleUndoError(
                     f"That edit is no longer the most recent: {edit.description} "
-                    f"({edit.newly_flagged} cells) was flagged since, perhaps in another tab"
+                    f"({edit.changes} cells) was {edit.action}ged since, perhaps in another tab"
                 )
             try:
-                self._write(edit, on=False, entry=log_entry("undo", id=edit.id, description=edit.description))
+                self._write(edit, undo=True, entry=log_entry("undo", id=edit.id, description=edit.description))
             except Exception as exc:
-                # Putting a failed undo back clears the edit's cells, which is the undo.
+                # Putting a failed undo back restores the cells to before the edit, which is the undo.
                 if getattr(exc, "rolled_back", False):
                     self.edits.pop()
                 raise

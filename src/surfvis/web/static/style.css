@@ -114,6 +114,13 @@ main { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; }
 .wf-button:hover:not(:disabled) { border-color: var(--accent); }
 .wf-button:disabled { opacity: 0.55; cursor: not-allowed; }
 .wf-apply:not(:disabled) { border-color: #d0308a; color: #d0308a; font-weight: 600; }
+.wf[data-action="unflag"] .wf-apply:not(:disabled) { border-color: #18bedc; color: #18bedc; }
+.wf-action { display: inline-flex; }
+.wf-action .wf-button { border-radius: 0; }
+.wf-action .wf-button:first-child { border-radius: 4px 0 0 4px; }
+.wf-action .wf-button:last-child { border-radius: 0 4px 4px 0; border-left: none; }
+.wf-action [data-action="flag"][aria-pressed="true"] { background: #d0308a; border-color: #d0308a; color: #fff; font-weight: 600; }
+.wf-action [data-action="unflag"][aria-pressed="true"] { background: #18bedc; border-color: #18bedc; color: #10121a; font-weight: 600; }
 .wf-flagstatus { color: var(--muted); font-size: 0.78rem; }
 .wf-flagstatus.error { color: #c0392b; }
 .wf[data-flag] .wf-canvas { cursor: crosshair; }

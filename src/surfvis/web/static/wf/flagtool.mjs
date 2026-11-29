@@ -1,5 +1,6 @@
 // Flagging from the waterfall (serve --allow-flagging): draw a selection, see
-// the cells it covers and how many it would newly flag, confirm, undo.
+// the cells it covers and how many it would change, confirm, undo. The
+// action toggle (or "u") chooses whether a selection flags or unflags.
 //
 // The gestures live in selection.mjs, the cell rule in select.mjs (the
 // server's rasterise, ported); this file wires them to the canvas, to /flag
@@ -9,15 +10,20 @@
 import { rasterise } from "./select.mjs";
 import { Selection, confirmLabel, undoLabel, sameBaseline, scopeParams } from "./selection.mjs";
 
-const FILL = "rgba(224, 48, 150, 0.35)";
-const LINE = "#e03096";
+// A pending selection's colours, by action: unflagging must never look like flagging.
+const COLOURS = {
+  flag: { fill: "rgba(224, 48, 150, 0.35)", line: "#e03096" },
+  unflag: { fill: "rgba(24, 190, 220, 0.35)", line: "#18bedc" },
+};
 const BACKUP_POLL_MS = 3000;
 
 // A pending selection outlives its panel: changing baseline within a scan
 // carries it to the next waterfall (same grid), so the same patch can be
 // flagged on several baselines with arrow, Enter, arrow, Enter. A new scan
-// discards it. Module state, since every panel imports this one module.
-let carried = null; // {scan: "field/spw/scan", vertices}
+// discards it. Its action goes with it -- arrow, Enter must not flag what
+// was being unflagged -- but a panel without one starts on flag. Module
+// state, since every panel imports this one module.
+let carried = null; // {scan: "field/spw/scan", vertices, action}
 
 const scanKey = (ctx) => `${ctx.field}/${ctx.spw}/${ctx.scan}`;
 
@@ -53,6 +59,7 @@ export function attach(root, api) {
   const scope = root.querySelector(".wf-scope");
   const applyBtn = root.querySelector(".wf-apply");
   const undoBtn = root.querySelector(".wf-undo");
+  const actionBtns = [...root.querySelectorAll(".wf-action button")];
   const status = root.querySelector(".wf-flagstatus");
   const life = api.life;
 
@@ -66,15 +73,23 @@ export function attach(root, api) {
   let disabled = null; // why flagging cannot happen here, or null
   let latest = null; // the most recent edit on the server
   let pollTimer = null;
+  let action = "flag"; // what a selection does: "flag" or "unflag"
+  // A waterfall showing other flags than FLAG: edits still apply to FLAG.
+  const shown = ctx.flagversion === "<none>" ? "no flags" : `flag version ${ctx.flagversion}`;
+  const against = ctx.flagversion ? ` This view shows ${shown}; counts and edits are against FLAG (current).` : "";
 
   const say = (text, error = false) => {
     status.textContent = text || "";
     status.classList.toggle("error", error);
   };
 
-  if (ctx.flagversion) {
-    const shows = ctx.flagversion === "<none>" ? "no flags" : `flag version ${ctx.flagversion}`;
-    disabled = `Showing ${shows}: switch flags to FLAG (current) to flag.`;
+  function setAction(next) {
+    action = next;
+    root.dataset.action = action;
+    for (const b of actionBtns) b.setAttribute("aria-pressed", String(b.dataset.action === action));
+    if (carried) carried.action = action;
+    if (sel.mode === "pending") onPending();
+    else api.redraw();
   }
 
   // Data and screen coordinates of a pointer event.
@@ -92,6 +107,7 @@ export function attach(root, api) {
       vertices: sel.vertices,
       correlations: allCorr.checked ? "all" : "product",
       ...scopeParams(scope.value),
+      action,
       ...extra,
     };
   }
@@ -101,8 +117,8 @@ export function attach(root, api) {
     applyBtn.hidden = !pending;
     if (pending) {
       applyBtn.textContent = dry ? confirmLabel(dry) : "Counting cells…";
-      // newly_flagged is null when the server did not read FLAG to count it (a large selection).
-      applyBtn.disabled = busy || !dry || dry.newly_flagged === 0 || !backupReady;
+      // changes is null when the server did not read FLAG to count it (a large selection).
+      applyBtn.disabled = busy || !dry || dry.action !== action || dry.changes === 0 || !backupReady;
       applyBtn.title = backupReady ? "Enter" : "Waiting for the backup flag version";
     }
     undoBtn.hidden = !latest;
@@ -117,7 +133,7 @@ export function attach(root, api) {
     spans = rasterise(sel.vertices, view.ntime, view.nchan);
     dry = null;
     uncountable = false;
-    carried = { scan: scanKey(ctx), vertices: sel.vertices.map((v) => [...v]) };
+    carried = { scan: scanKey(ctx), vertices: sel.vertices.map((v) => [...v]), action };
     const id = ++dryFor;
     dryAbort?.abort();
     dryAbort = new AbortController();
@@ -132,7 +148,7 @@ export function attach(root, api) {
       const out = await postJSON("/flag", body({ dry_run: true }), dryAbort.signal);
       if (id !== dryFor || sel.mode !== "pending") return;
       dry = out;
-      say(backupReady ? "Enter to flag, Esc to cancel." : "");
+      say(backupReady ? `Enter to ${action}, Esc to cancel.${against}` : against.trim());
     } catch (err) {
       if (id !== dryFor) return;
       uncountable = true;
@@ -154,17 +170,20 @@ export function attach(root, api) {
   }
 
   async function apply() {
-    if (busy || sel.mode !== "pending" || !dry || dry.newly_flagged === 0 || !backupReady || disabled) return;
+    if (busy || sel.mode !== "pending" || !dry || dry.changes === 0 || !backupReady || disabled) return;
+    // The count must be for the action that will be written, not one switched from.
+    if (dry.action !== action) return;
     busy = true;
     refreshButtons();
-    say("Flagging…");
+    say(action === "unflag" ? "Unflagging…" : "Flagging…");
     try {
       const out = await postJSON("/flag", body());
       latest = out;
       sel.clear();
       spans = null;
       dry = null;
-      say(`Flagged ${out.newly_flagged.toLocaleString("en-US")} new cells.`);
+      const n = out.changes.toLocaleString("en-US");
+      say(out.action === "unflag" ? `Unflagged ${n} cells.` : `Flagged ${n} new cells.`);
       // The heatmap marks what this edit made stale.
       document.dispatchEvent(new CustomEvent("surfvis:flagged"));
       await api.reload();
@@ -231,15 +250,16 @@ export function attach(root, api) {
     pollTimer = setTimeout(async () => {
       if (!root.isConnected) return;
       await loadState();
-      if (backupReady && !disabled) say(sel.mode === "pending" ? "Backup saved. Enter to flag." : "Backup saved.");
+      if (backupReady && !disabled) say(sel.mode === "pending" ? `Backup saved. Enter to ${action}.` : "Backup saved.");
     }, BACKUP_POLL_MS);
   }
 
   // Drawing: the pending selection's cells, then outlines and vertices.
   api.addLayer((g) => {
     const win = api.window;
+    const colour = COLOURS[action];
     if (spans && win) {
-      g.fillStyle = FILL;
+      g.fillStyle = colour.fill;
       for (const [i, a, b] of spans) {
         if (i + 0.5 < win.t0 || i - 0.5 > win.t1 || b - 0.5 < win.c0 || a - 0.5 > win.c1) continue;
         const p = api.toScreen(i - 0.5, a - 0.5);
@@ -249,7 +269,7 @@ export function attach(root, api) {
     }
     const outline = sel.mode === "dragging" ? sel.dragRect : sel.vertices;
     if (!outline || !outline.length) return;
-    g.strokeStyle = LINE;
+    g.strokeStyle = colour.line;
     g.lineWidth = 1.5;
     g.setLineDash(sel.mode === "pending" ? [] : [5, 3]);
     g.beginPath();
@@ -263,7 +283,7 @@ export function attach(root, api) {
     g.stroke();
     g.setLineDash([]);
     if (sel.mode === "drawing") {
-      g.fillStyle = LINE;
+      g.fillStyle = colour.line;
       sel.vertices.forEach(([t, c], k) => {
         const p = api.toScreen(t, c);
         g.beginPath();
@@ -334,6 +354,12 @@ export function attach(root, api) {
       // Never act on auto-repeat: holding Enter would close a selection and,
       // once its count arrived, apply it. Modified keys are someone else's.
       if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      // "u" switches the action; it never writes (Enter after the recount does).
+      if (e.key === "u" && !disabled && !busy) {
+        e.preventDefault();
+        setAction(action === "flag" ? "unflag" : "flag");
+        return;
+      }
       const what = sel.key(e.key);
       if (!what) return;
       e.preventDefault();
@@ -366,6 +392,16 @@ export function attach(root, api) {
     },
     { signal: life },
   );
+  for (const b of actionBtns) {
+    b.addEventListener(
+      "click",
+      () => {
+        b.blur();
+        if (!busy && b.dataset.action !== action) setAction(b.dataset.action);
+      },
+      { signal: life },
+    );
+  }
   for (const control of [allCorr, scope]) {
     control.addEventListener(
       "change",
@@ -382,7 +418,7 @@ export function attach(root, api) {
     // A selection carried over from the previous baseline of this scan.
     if (!disabled && carried && carried.scan === scanKey(ctx)) {
       sel.setPending(carried.vertices);
-      onPending();
+      setAction(carried.action || "flag"); // counts it
     } else if (carried && carried.scan !== scanKey(ctx)) {
       carried = null;
     }
