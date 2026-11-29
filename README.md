@@ -347,7 +347,9 @@ patch of RFI can be flagged across baselines with the arrow keys and Enter.
 
 **Unflag** clears FLAG on the selected cells instead, whoever set it (the
 observatory, AOFlagger, `flag-chi2`), and clears FLAG_ROW on every row the
-selection reaches, since FLAG_ROW would otherwise still hide them. It takes
+selection reaches, since FLAG_ROW would otherwise still hide them (so on
+such a row, cells outside the selection whose FLAG is clear show unflagged
+too). It takes
 the same scopes and correlations, its selection is drawn in cyan rather than
 magenta, and its button reads "Unflag N flagged cells". Undo puts back
 exactly the flags it cleared. A new panel starts on Flag, unless it carries

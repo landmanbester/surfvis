@@ -542,6 +542,8 @@ def stale_cells(
     for e in entries:
         if e.get("event") != "apply" or (e.get("field"), e.get("spw"), e.get("scan")) != (field_id, spw, scan):
             continue
+        if e.get("flag_changed") is False:  # FLAG_ROW only, which chi2 does not count
+            continue
         applied = float(e.get("unix", 0))
         undone = gone.get(e.get("id"))
         touched = _edit_cells(e, names)
@@ -1012,6 +1014,7 @@ class Flagger:
                 }
             nnew = 0
             touched_any = False
+            flag_changed = False  # FLAG itself, which is all chi2 counts (not FLAG_ROW)
             changed_chunks: list[tuple[int, int, bytes]] = []
             row_set: list[np.ndarray] = []
             table = arcae.table(self.ms)
@@ -1036,7 +1039,8 @@ class Flagger:
                         # reaches loses it; undo sets it again on exactly these.
                         cleared = np.flatnonzero(fr & cells.any(axis=(1, 2)))
                         row_set.append(i0 + cleared)
-                        touched_any = touched_any or bool(changed.any()) or bool(cleared.size)
+                        flag_changed = flag_changed or bool(changed.any())
+                        touched_any = touched_any or flag_changed or bool(cleared.size)
                         continue
                     nnew += int((cells & ~shown).sum())
                     if dry_run:
@@ -1054,7 +1058,8 @@ class Flagger:
                             keep[j0:j1] = whole[:, outside].all(axis=(1, 2))
                         full = full[keep]
                     row_set.append(i0 + full)
-                    touched_any = touched_any or bool(changed.any())
+                    flag_changed = flag_changed or bool(changed.any())
+                    touched_any = touched_any or flag_changed
             finally:
                 table.close()
             summary = {
@@ -1120,6 +1125,8 @@ class Flagger:
                 freqs_hz=[float(freqs[c0]), float(freqs[c1 - 1])],
                 cells=ncells,
                 changes=nnew,
+                # False for an unflag that cleared only FLAG_ROW: no chi2 goes stale.
+                flag_changed=flag_changed,
             )
             self._write(edit, undo=False, entry=entry)
             self._record(edit)

@@ -277,3 +277,26 @@ def test_unflag_route_and_any_flags_shown(chi2_zarr, writable_ms):
     after, after_row = _flags(writable_ms)
     np.testing.assert_array_equal(after, before)
     np.testing.assert_array_equal(after_row, before_row)
+
+
+@needs_web
+def test_an_unflag_of_flag_row_alone_leaves_chi2_fresh(chi2_zarr, writable_ms):
+    """chi2 counts FLAG, not FLAG_ROW: clearing only FLAG_ROW is an edit, but no heatmap cell goes stale."""
+    from surfvis.web import flagging
+    from surfvis.web.flagging import Flagger
+
+    names = list(chi2_zarr["ms"]["antenna_names"])
+    rows = _baseline_rows(writable_ms, 0, 2, scan=1)
+    flag, flag_row = _flags(writable_ms)
+    flag_row[rows[3]] = True  # FLAG_ROW set, FLAG clear, as some flaggers leave a row
+    _set(writable_ms, flag_row=flag_row)
+    flagger = _ready(Flagger(writable_ms))
+    out = flagger.apply(0, 0, 1, names[0], names[2], np.array(_rect(3, 3, 0, 4)), [0, 1, 2, 3], action="unflag")
+    assert out["changes"] == 5 * 4 and not _flags(writable_ms)[1][rows[3]]
+    np.testing.assert_array_equal(_flags(writable_ms)[0], flag)
+    computed = np.zeros((len(names),) * 2)
+    assert flagging.stale_cells(writable_ms, 0, 0, 1, computed, names)[0] == 0
+    # One that clears FLAG too does make the cell stale.
+    flagger.apply(0, 0, 1, names[0], names[2], np.array(_rect(0, 0, 0, 0)), [0], action="flag")
+    flagger.apply(0, 0, 1, names[0], names[2], np.array(_rect(0, 0, 0, 0)), [0], action="unflag")
+    assert flagging.stale_cells(writable_ms, 0, 0, 1, computed, names)[0] == 2

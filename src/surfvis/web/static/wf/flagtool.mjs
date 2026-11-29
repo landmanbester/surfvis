@@ -87,7 +87,9 @@ export function attach(root, api) {
     action = next;
     root.dataset.action = action;
     for (const b of actionBtns) b.setAttribute("aria-pressed", String(b.dataset.action === action));
-    if (carried) carried.action = action;
+    // Only a pending selection takes the new action with it: one already
+    // applied (still carried, for arrow-Enter) keeps the action it was applied with.
+    if (carried && sel.mode === "pending") carried.action = action;
     if (sel.mode === "pending") onPending();
     else api.redraw();
   }
@@ -355,7 +357,7 @@ export function attach(root, api) {
       // once its count arrived, apply it. Modified keys are someone else's.
       if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
       // "u" switches the action; it never writes (Enter after the recount does).
-      if (e.key === "u" && !disabled && !busy) {
+      if (e.key.toLowerCase() === "u" && !disabled && !busy) { // "U" with Caps Lock
         e.preventDefault();
         setAction(action === "flag" ? "unflag" : "flag");
         return;

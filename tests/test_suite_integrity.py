@@ -26,7 +26,7 @@ EXPECTED = {
     "test_flagging.py": (24, 24),
     "test_scopes.py": (11, 11),
     "test_shutdown.py": (4, 4),
-    "test_unflag.py": (7, 7),
+    "test_unflag.py": (8, 8),
     "test_recompute.py": (8, 8),
     "test_install.py": (2, 0),
     "test_planes.py": (9, 0),

@@ -376,7 +376,16 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   `action` (absent means flag, so older journals still recover), and
   `recover` restores an edit's cells to before it was applied:
   `on=edit.on(undo=True)`. Unflag edits mark heatmap cells stale like flag
-  edits; `stale_cells` is action-blind. Descriptions start `unflag `.
+  edits, except one that cleared only FLAG_ROW: chi2 counts FLAG alone, so
+  its audit entry has `flag_changed: false` and `stale_cells` skips it.
+  Descriptions start `unflag `. Two consequences of clearing FLAG_ROW on
+  every reached row: `changes` counts only selected cells, though such a
+  row's other channels and correlations, where FLAG is clear, also stop
+  showing flagged; and undoing an unflag sets FLAG_ROW again even if
+  another tool has since unflagged cells of that row (undo restores the
+  row as the edit found it). A server older than unflagging would recover
+  an unflag's journal as a flag edit (completing, not rolling back, the
+  unflag).
 - **Undo** (`POST /flag/undo {"id": n}`) reverts exactly the cells edit `n`
   changed, reading the rows as they are now, and recomputes (flag) or sets
   again (unflag) FLAG_ROW only on the rows that edit changed it on. The stack is shared by every tab, so `n` must
@@ -765,6 +774,8 @@ JSON `/flag` needs: field, spw, scan, p, q, product, gtable, flagversion) and
   "Unflag N flagged cells" and "Undo unflag of ...". A panel starts on flag,
   except that a carried pending selection brings its action: otherwise
   arrow, Enter would flag on the next baseline the patch being unflagged.
+  Switching with nothing pending does not change a carried, already applied
+  selection's action. `u` and `U` (Caps Lock) both switch.
 - **After apply or undo** the waterfall re-fetches in place (`api.reload`),
   keeping zoom and colours; an undo of another baseline only reports.
 - **Carrying.** A pending selection is module state in `flagtool.mjs`, carried
