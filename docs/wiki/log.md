@@ -2,11 +2,19 @@
 type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
-timestamp: 2026-11-28
-last_verified_commit: 1c29b94
+timestamp: 2026-11-29
+last_verified_commit: 8a94270
 ---
 
 # Wiki changelog
+
+## 2026-11-29 — unflagging (verified at `8a94270`)
+
+- **web-app.md:** edits have an action (flag or unflag); unflag clears
+  FLAG_ROW on the rows it reaches; recovery follows the journalled action;
+  `/flag` no longer refuses a selection drawn over a flag version or
+  "none"; the Flag | Unflag toggle and `u`; the count key is `changes`.
+- **GLOSSARY.md:** Edit generalised; new term Action.
 
 ## 2026-11-28 — flagging complete, docs brought up to date (verified at `1c29b94`)
 

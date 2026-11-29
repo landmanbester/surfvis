@@ -3,8 +3,8 @@ type: reference
 title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
-timestamp: 2026-11-28
-last_verified_commit: 1c29b94
+timestamp: 2026-11-29
+last_verified_commit: 8a94270
 ---
 
 # Chi-squared browser
@@ -171,7 +171,7 @@ column given by its MSv4 name is translated back, so it is never listed twice.
   **none** (`msdata.NO_FLAGS`, the value `<none>`; angle brackets keep it
   apart from any version name) shows the data with no MS flags, to toggle
   the mask off and see what it hides. Gaps and unusable gains stay flagged.
-  Drawing is disabled, as for a saved version.
+  Drawing still works on it, as on a saved version: edits apply to FLAG (current).
 - **The colour scale ignores the flags menu.** It is set once per plane from
   FLAG as it is when the plane is first drawn (the canvas route reads FLAG
   for it if a version or "none" is asked for first), and every flag version,
@@ -310,7 +310,7 @@ The selected cell keeps an outline (`.selected`) across heatmap re-renders.
 
 Design: issue #16, implemented in full (steps 1-5). Source: `web/flagging.py`, the `/flag*` routes in `app.py`,
 and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
-(selection, pending selection, edit, scope, backup) are in `GLOSSARY.md`.
+(selection, pending selection, edit, action, scope, backup) are in `GLOSSARY.md`.
 
 - **Selections are polygons** in the waterfall's (time slot, channel) data
   coordinates; a rectangle is four vertices. `rasterise` selects a cell when
@@ -319,7 +319,7 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   `t - 0.5` / `c + 0.5`. The server's mask is what is written; a client preview
   must use the same rule.
 - **`POST /flag`** takes `{field, spw, scan, p, q, product, vertices,
-  correlations, baselines, antenna, gtable, flagversion, dry_run}`: the
+  correlations, baselines, antenna, action, gtable, flagversion, dry_run}`: the
   polygon plus the panel's settings it was drawn on. `baselines` is the
   scope (step 4): `baseline` (the default, the panel's), `antenna` (every
   baseline of `antenna`, an index that must be `p` or `q`, else 400; its
@@ -333,9 +333,10 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   (`msdata.product_correlations`): XX and YY for I, and all four for
   anything corrected by a full-Jones gain table. An unset `gtable` means the
   term `chi2` used, as on `/waterfall`; it must be on the allow-list (403),
-  and a term that is not a gain table is a 400. A non-empty `flagversion`
-  is refused with 409, dry runs too: the picture showed a saved version, not
-  the FLAG the write builds on. Rows are found with
+  and a term that is not a gain table is a 400. `flagversion` is ignored:
+  an edit drawn over a saved version or "none" applies to, and is counted
+  against, FLAG (current), and the panel says so. (It was refused with 409
+  until unflagging, which needs to see the cells it clears.) Rows are found with
   `msdata.baseline_rows` (shared with the flag-version reader) and mapped to
   slots with `msdata.slot_index`. It returns the baseline's rows stored either
   way round plus a `reversed` mask; on reversed rows the chosen correlations
@@ -362,9 +363,23 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   a tiled FLAG column's fixed cell shape is read transposed and the copy fails.
   TaQL `SELECT ... GIVING ... AS PLAIN` was rejected: it copies every subtable
   and labels the result a Measurement Set.
-- **Undo** (`POST /flag/undo {"id": n}`) clears exactly the cells edit `n`
-  turned on, reading the rows as they are now, and recomputes FLAG_ROW only
-  for rows that edit flagged. The stack is shared by every tab, so `n` must
+- **Unflag** (`action: "unflag"`; `flagging.ACTIONS`). An edit has an
+  action; an unflag edit records the cells it turned *off* (`cells & FLAG`)
+  in the same `Edit.changed` masks, and in `row_set` every row the
+  selection reaches whose FLAG_ROW was set: `_baseline_flags` ORs FLAG_ROW
+  in, so leaving it would hide the cleared cells. `Edit.on(undo)` says which
+  way `_put_cells` goes: a flag edit applies by setting and undoes by
+  clearing, an unflag edit the reverse, and the clear path's FLAG_ROW
+  recompute (`all(FLAG)`) is then exactly "cleared" on apply. `changes` counts
+  cells as a waterfall shows them (`FLAG | FLAG_ROW`): newly flagged ones
+  for flag, flagged ones for unflag. The journal and the audit log carry
+  `action` (absent means flag, so older journals still recover), and
+  `recover` restores an edit's cells to before it was applied:
+  `on=edit.on(undo=True)`. Unflag edits mark heatmap cells stale like flag
+  edits; `stale_cells` is action-blind. Descriptions start `unflag `.
+- **Undo** (`POST /flag/undo {"id": n}`) reverts exactly the cells edit `n`
+  changed, reading the rows as they are now, and recomputes (flag) or sets
+  again (unflag) FLAG_ROW only on the rows that edit changed it on. The stack is shared by every tab, so `n` must
   be the most recent edit (409 otherwise, and when empty): a button showing
   an older edit cannot undo another tab's newer one. Edit ids are
   microseconds since the epoch, so they are unique across restarts too.
@@ -391,12 +406,13 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
 - **Dry runs on wide scopes.** A full-band rectangle over every baseline of
   a MeerKAT scan is ~1e11 cells: reading FLAG to count it takes minutes,
   twice (dry run, then apply). Above `DRY_RUN_CELLS` (2^26) a dry run
-  returns the cells selected with `newly_flagged: null` and the button
+  returns the cells selected with `changes: null` and the button
   reads "Flag up to N cells"; the apply reports the real count. Dry runs do
   not take the `Flagger` lock, and the browser aborts a superseded one.
   `baselines` counts those with rows in the selected slots. The stack is per process; the backup version is the durable
   fallback. `GET /flag/state` lists the edits. Apply and undo share one
-  idempotent operation, `_put_cells(table, edit, on)`.
+  idempotent operation, `_put_cells(table, edit, on)`; the API's count is
+  `changes` (it was `newly_flagged` before unflagging).
 - **Crash safety: the journal.** casacore flushes a TiledShapeStMan (where
   real MSs keep FLAG) by truncating its header file `table.f<n>` (`O_TRUNC`)
   and writing it again, and fsyncs neither the header nor the tiles (strace).
@@ -414,8 +430,9 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   flush happens inside `putcol`, never after `close` returns, so the window
   is fully covered. `flagging.recover(ms)` runs at `serve --allow-flagging`
   startup, before the backup: if the MS does not open it puts the saved
-  headers back (keeping the files as found in `found/`), then clears the
-  journalled cells -- which rolls back an apply and completes an undo -- and
+  headers back (keeping the files as found in `found/`), then puts the
+  journalled cells back as they were before the edit (cleared for flag,
+  set for unflag) -- which rolls back an apply and completes an undo -- and
   is itself safe to interrupt. A write that raises in-process runs the same
   recovery at once; if that fails too, `Flagger.broken` is set and writes are
   refused until a restart. 25 random `kill -9`s during a stream of edits (7
@@ -739,6 +756,15 @@ JSON `/flag` needs: field, spw, scan, p, q, product, gtable, flagversion) and
   panel starts at "this one", so a wide scope cannot follow you to the next
   baseline. A carried pending selection is still carried; it is the scope
   that resets.
+- **Action toggle** (`.wf-action`, Flag | Unflag, or the `u` key, which
+  is ignored on auto-repeat and with modifiers). Switching never writes; with
+  a selection pending it re-counts, and the confirm button stays disabled
+  until the count is for the current action (`dry.action === action`).
+  Unflag draws the selection in cyan (`COLOURS`) and colours the toggle and
+  confirm button to match (`.wf[data-action="unflag"]`); labels say
+  "Unflag N flagged cells" and "Undo unflag of ...". A panel starts on flag,
+  except that a carried pending selection brings its action: otherwise
+  arrow, Enter would flag on the next baseline the patch being unflagged.
 - **After apply or undo** the waterfall re-fetches in place (`api.reload`),
   keeping zoom and colours; an undo of another baseline only reports.
 - **Carrying.** A pending selection is module state in `flagtool.mjs`, carried
@@ -747,9 +773,10 @@ JSON `/flag` needs: field, spw, scan, p, q, product, gtable, flagversion) and
   Enter flags one patch across baselines. Esc or a new gesture discards it;
   a new scan drops it. While a shape is being drawn the panel has
   `data-drawing="1"` and `app.js` ignores the arrow keys.
-- **Disabled** while the flags menu shows a saved version (and the server
-  refuses such requests); confirming waits for the backup, polled from
-  `/flag/state` every 3 s.
+- **Any flags shown.** Drawing works whatever the flags menu shows ("none"
+  is how one sees what to unflag); the status line then says counts and
+  edits are against FLAG (current). Confirming waits for the backup,
+  polled from `/flag/state` every 3 s.
   Layers added through `api.addLayer(fn)` draw clipped to the plot area.
 - **Cache:** static files are served `Cache-Control: no-cache`
   (`RevalidatedStaticFiles`), because imports between ES modules cannot carry

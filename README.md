@@ -322,7 +322,7 @@ the panel says so.
 ### Flagging by hand
 
 `surfvis serve` is read-only unless started with `--allow-flagging`. With it,
-you can flag by hand on a baseline's waterfall
+you can flag and unflag by hand on a baseline's waterfall
 ([#16](https://github.com/ratt-ru/surfvis/issues/16)):
 
 | Do | To |
@@ -330,7 +330,8 @@ you can flag by hand on a baseline's waterfall
 | drag | select a rectangle of cells |
 | click, click, click... | draw a polygon; click its first vertex, double-click or press Enter to close it |
 | Backspace / Esc | drop the last vertex / cancel |
-| Enter, or the Flag button | flag the pending selection, after reading how many new cells it covers |
+| Enter, or the confirm button | flag (or unflag) the pending selection, after reading how many cells it changes |
+| u, or the Flag / Unflag toggle | switch what a selection does; it never writes by itself |
 | Ctrl/Cmd-Z, or the Undo button | undo the latest edit, which the button names |
 
 A closed selection is only shaded and counted; nothing is written until you
@@ -343,7 +344,18 @@ many baselines it will touch. Whatever its scope, one selection is one edit
 and one undo. A
 pending selection follows you to the next baseline of the same scan, so one
 patch of RFI can be flagged across baselines with the arrow keys and Enter.
-Drawing is disabled while the flags menu shows a saved flag version or none. Before
+
+**Unflag** clears FLAG on the selected cells instead, whoever set it (the
+observatory, AOFlagger, `flag-chi2`), and clears FLAG_ROW on every row the
+selection reaches, since FLAG_ROW would otherwise still hide them. It takes
+the same scopes and correlations, its selection is drawn in cyan rather than
+magenta, and its button reads "Unflag N flagged cells". Undo puts back
+exactly the flags it cleared. A new panel starts on Flag, unless it carries
+a pending selection from the previous baseline, which keeps its action.
+Flags the data implies (gaps, flagged gains) are not in FLAG and cannot be
+unflagged. To see what you are unflagging, choose **none** in the flags menu
+(or untick "show flags"): you can draw on any flag version, and counts and
+edits always apply to FLAG (current). Before
 its first write, a flagging session saves FLAG as a CASA flag version named
 `surfvis_before_<UTC timestamp>`, so `flagmanager` (or the flags menu) can
 restore it.
