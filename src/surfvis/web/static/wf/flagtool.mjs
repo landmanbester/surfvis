@@ -8,7 +8,16 @@
 // is a preview and the counts come from a dry run.
 
 import { rasterise } from "./select.mjs";
-import { Selection, confirmLabel, undoLabel, sameBaseline, scopeParams } from "./selection.mjs";
+import {
+  Selection,
+  canApply,
+  carryOnSwitch,
+  confirmLabel,
+  undoLabel,
+  sameBaseline,
+  scopeParams,
+  startingAction,
+} from "./selection.mjs";
 
 // A pending selection's colours, by action: unflagging must never look like flagging.
 const COLOURS = {
@@ -87,9 +96,7 @@ export function attach(root, api) {
     action = next;
     root.dataset.action = action;
     for (const b of actionBtns) b.setAttribute("aria-pressed", String(b.dataset.action === action));
-    // Only a pending selection takes the new action with it: one already
-    // applied (still carried, for arrow-Enter) keeps the action it was applied with.
-    if (carried && sel.mode === "pending") carried.action = action;
+    carried = carryOnSwitch(carried, sel.mode, action);
     if (sel.mode === "pending") onPending();
     else api.redraw();
   }
@@ -120,7 +127,7 @@ export function attach(root, api) {
     if (pending) {
       applyBtn.textContent = dry ? confirmLabel(dry) : "Counting cells…";
       // changes is null when the server did not read FLAG to count it (a large selection).
-      applyBtn.disabled = busy || !dry || dry.action !== action || dry.changes === 0 || !backupReady;
+      applyBtn.disabled = !canApply({ busy, mode: sel.mode, dry, action, backupReady, disabled });
       applyBtn.title = backupReady ? "Enter" : "Waiting for the backup flag version";
     }
     undoBtn.hidden = !latest;
@@ -172,9 +179,7 @@ export function attach(root, api) {
   }
 
   async function apply() {
-    if (busy || sel.mode !== "pending" || !dry || dry.changes === 0 || !backupReady || disabled) return;
-    // The count must be for the action that will be written, not one switched from.
-    if (dry.action !== action) return;
+    if (!canApply({ busy, mode: sel.mode, dry, action, backupReady, disabled })) return;
     busy = true;
     refreshButtons();
     say(action === "unflag" ? "Unflagging…" : "Flagging…");
@@ -420,7 +425,7 @@ export function attach(root, api) {
     // A selection carried over from the previous baseline of this scan.
     if (!disabled && carried && carried.scan === scanKey(ctx)) {
       sel.setPending(carried.vertices);
-      setAction(carried.action || "flag"); // counts it
+      setAction(startingAction(carried, scanKey(ctx))); // counts it
     } else if (carried && carried.scan !== scanKey(ctx)) {
       carried = null;
     }

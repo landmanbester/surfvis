@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Selection, confirmLabel, undoLabel, sameBaseline, scopeParams, DRAG_PX } from "../../src/surfvis/web/static/wf/selection.mjs";
+import {
+  Selection,
+  canApply,
+  carryOnSwitch,
+  confirmLabel,
+  undoLabel,
+  sameBaseline,
+  scopeParams,
+  startingAction,
+  DRAG_PX,
+} from "../../src/surfvis/web/static/wf/selection.mjs";
 
 // One cell per 10 px, slot axis pointing down the screen (as near enough for these tests).
 const toScreen = (t, c) => ({ x: c * 10, y: t * 10 });
@@ -140,6 +150,35 @@ test("unflag labels name the action, so a confirm button can never be mistaken f
     undoLabel({ action: "unflag", antennas: ["m000", "m001"], scan: 3, changes: 12 }),
     "Undo unflag of m000–m001, scan 3, 12 cells",
   );
+});
+
+test("Enter writes only on a count for the action that will be written", () => {
+  const ready = { busy: false, mode: "pending", dry: { action: "flag", changes: 12 }, action: "flag", backupReady: true, disabled: "" };
+  assert.ok(canApply(ready));
+  assert.ok(canApply({ ...ready, dry: { action: "unflag", changes: 3 }, action: "unflag" }));
+  assert.ok(canApply({ ...ready, dry: { action: "flag", changes: null } }), "an uncounted large selection may be written");
+  // Switched to unflag while the flag count still stands (the recount is in flight).
+  assert.ok(!canApply({ ...ready, action: "unflag" }));
+  assert.ok(!canApply({ ...ready, dry: { action: "unflag", changes: 3 } }));
+  assert.ok(!canApply({ ...ready, dry: null }), "no count yet");
+  assert.ok(!canApply({ ...ready, dry: { action: "flag", changes: 0 } }), "nothing to change");
+  assert.ok(!canApply({ ...ready, busy: true }));
+  assert.ok(!canApply({ ...ready, mode: "drawing" }));
+  assert.ok(!canApply({ ...ready, backupReady: false }));
+  assert.ok(!canApply({ ...ready, disabled: "Flagging needs serve --allow-flagging." }));
+});
+
+test("a carried selection keeps its action to the next baseline; a switch moves only a pending one", () => {
+  const carried = { scan: "0/0/1", vertices: [[0, 0]], action: "unflag" };
+  assert.equal(startingAction(carried, "0/0/1"), "unflag", "arrow must not flag what was being unflagged");
+  assert.equal(startingAction(carried, "0/0/2"), "flag", "another scan starts on flag");
+  assert.equal(startingAction(null, "0/0/1"), "flag");
+  assert.equal(startingAction({ ...carried, action: undefined }, "0/0/1"), "flag");
+  assert.equal(carryOnSwitch(carried, "pending", "flag").action, "flag");
+  assert.equal(carried.action, "unflag", "not mutated");
+  // Applied, still carried for arrow-Enter: "u" with nothing pending must not change it.
+  assert.equal(carryOnSwitch(carried, "idle", "flag"), carried);
+  assert.equal(carryOnSwitch(null, "pending", "flag"), null);
 });
 
 test("an edit is on the panel's baseline in either order, in the same partition", () => {

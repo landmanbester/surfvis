@@ -176,6 +176,29 @@ export function sameBaseline(edit, ctx, name1, name2) {
   return (a === name1 && b === name2) || (a === name2 && b === name1);
 }
 
+// Whether Enter (or the confirm button) may write the pending selection.
+// The count must be for the action that will be written: after a switch,
+// the old action's count stands until the recount arrives, and writing on
+// it would apply one action under the other's label and number.
+export function canApply({ busy, mode, dry, action, backupReady, disabled }) {
+  return !busy && !disabled && mode === "pending" && !!dry && dry.action === action && dry.changes !== 0 && !!backupReady;
+}
+
+// The carried selection after the action switches to next. Only a pending
+// selection takes the new action; one already applied (still carried, for
+// arrow-Enter) keeps the action it was applied with, so arrow-Enter repeats it.
+export function carryOnSwitch(carried, mode, next) {
+  if (!carried || mode !== "pending") return carried;
+  return { ...carried, action: next };
+}
+
+// The action a new panel starts on: a selection carried within its scan
+// brings its own (arrow-Enter must not flag what was being unflagged);
+// anything else starts on flag.
+export function startingAction(carried, scan) {
+  return carried && carried.scan === scan ? carried.action || "flag" : "flag";
+}
+
 // The /flag fields for the scope menu's value: "baseline", "antenna:<index>" or "all".
 export function scopeParams(value) {
   if (value?.startsWith("antenna:")) return { baselines: "antenna", antenna: Number(value.slice(8)) };
