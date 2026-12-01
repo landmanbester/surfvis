@@ -74,7 +74,7 @@ def test_flag_writes_exactly_the_selected_cells(chi2_zarr, writable_ms):
     np.testing.assert_array_equal(after, expected)
     np.testing.assert_array_equal(after_row, before_row | expected.all(axis=(1, 2)))
     assert out["cells"] == 3 * 5 * 2
-    assert out["newly_flagged"] == int((~before[sel] & ~before_row[rows[3:6], None, None]).sum())
+    assert out["changes"] == int((~before[sel] & ~before_row[rows[3:6], None, None]).sum())
 
     # The browser sees the write at once.
     wf = msdata.waterfall(writable_ms, 0, 0, 1, names[0], names[2], "XX", "RESIDUAL")
@@ -188,25 +188,6 @@ def test_flag_routes(chi2_zarr, writable_ms):
     assert client.post("/flag", json={**body, "vertices": _rect(50, 60, 0, 3)}).status_code == 400
     # Linear feeds cannot form RR.
     assert client.post("/flag", json={**body, "product": "RR", "correlations": "product"}).status_code == 400
-
-
-@needs_web
-def test_a_selection_drawn_over_a_saved_flag_version_is_refused(chi2_zarr, writable_ms):
-    """The picture shows a version's flags; the write would build on FLAG. Refuse, even a dry run."""
-    pytest.importorskip("httpx2")
-    from fastapi.testclient import TestClient
-
-    from surfvis.web.app import create_app
-
-    client = TestClient(create_app(chi2_zarr["zarr"], ms=writable_ms, allow_flagging=True))
-    _wait_for_backup(client)
-    before, _ = _flags(writable_ms)
-    body = {"field": 0, "spw": 0, "scan": 1, "p": 0, "q": 2, "product": "XX", "vertices": _rect(1, 2, 4, 9)}
-    for version in ("older", "<none>"):
-        for dry_run in (True, False):
-            r = client.post("/flag", json={**body, "flagversion": version, "dry_run": dry_run})
-            assert r.status_code == 409 and "FLAG (current)" in r.json()["detail"]
-    np.testing.assert_array_equal(_flags(writable_ms)[0], before)
 
 
 @needs_web
@@ -620,7 +601,7 @@ def test_undo_keeps_flags_written_since(chi2_zarr, writable_ms):
     edit = flagger.edits[-1]
     assert edit.chan == (0, 10)
     changed = sum(_unpack(blob, (i1 - i0, 10, edit.ncorr)).sum() for i0, i1, blob in edit.changed)
-    assert changed == out["newly_flagged"]
+    assert changed == out["changes"]
 
     with table(writable_ms, readonly=False, ack=False) as t:
         flag = t.getcol("FLAG")
@@ -800,7 +781,7 @@ def test_recovery_is_idempotent_and_leaves_newer_flags(chi2_zarr, writable_ms):
         changed=[(0, 2, _pack(changed))],
         row_set=np.array([], np.int64),
         cells=2,
-        newly_flagged=2,
+        changes=2,
         description="by hand",
     )
     with table(writable_ms, readonly=False, ack=False) as t:

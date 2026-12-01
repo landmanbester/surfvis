@@ -155,7 +155,7 @@ def test_counts_and_refusals(ms, monkeypatch):
     exact = flagger.apply(0, 0, 1, "m000", "m001", np.array(_rect(0, 5, 0, 31)), [0, 3], dry_run=True, scope="all")
     monkeypatch.setattr(flagging, "DRY_RUN_CELLS", 100)
     rough = flagger.apply(0, 0, 1, "m000", "m001", np.array(_rect(0, 5, 0, 31)), [0, 3], dry_run=True, scope="all")
-    assert rough["newly_flagged"] is None and rough["cells"] == exact["cells"] and exact["newly_flagged"] is not None
+    assert rough["changes"] is None and rough["cells"] == exact["cells"] and exact["changes"] is not None
 
     flagger.apply(0, 0, 1, "m000", "m001", np.array(_rect(1, 2, 3, 4)), [0])
     with pytest.raises(ValueError, match="Nothing new"):
@@ -208,7 +208,7 @@ def test_chunks_and_channel_ranges_write_the_same_cells(ms, tmp_path, monkeypatc
     small_flagger = _flagger(other)
     small = small_flagger.apply(0, 0, 1, "m001", "m003", poly, [1, 2], scope="all")
     assert len(small_flagger.edits[-1].changed) > 10
-    assert (big["cells"], big["newly_flagged"]) == (small["cells"], small["newly_flagged"])
+    assert (big["cells"], big["changes"]) == (small["cells"], small["changes"])
     np.testing.assert_array_equal(_columns(ms)["FLAG"], _columns(other)["FLAG"])
     small_flagger.undo()
     np.testing.assert_array_equal(_columns(other)["FLAG"], original)

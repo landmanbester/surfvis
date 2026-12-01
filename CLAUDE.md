@@ -49,7 +49,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/src -w /src \
    PYTHONPATH=/tmp/t:/src/src:/src /tmp/t/bin/pytest tests/ -q -W ignore"
 ```
 
-That is the only way to run the full suite (151 tests; the node one skips in the container). **CI does not run them** —
+That is the only way to run the full suite (159 tests; the node one skips in the container). **CI does not run them** —
 `.github/workflows/ci.yml` installs the lightweight package only, deliberately,
 since python-casacore and numba make CI slow and brittle. Verify locally.
 
@@ -310,7 +310,11 @@ process pool, the pickling and the parent reduction together.
 `web/flagging.py`: selections are polygons in (time slot, channel), rasterised
 on the server by cell centre and even-odd; writes need `serve
 --allow-flagging`, save FLAG as a CASA flag version before the first write, and
-keep an undo stack. The canvas draws selections (`static/wf/selection.mjs`
+keep an undo stack. An edit has an action, flag or unflag (`Edit.on(undo)`
+says which way `_put_cells` goes); an unflag clears FLAG_ROW on every row it
+reaches, since the waterfall ORs FLAG_ROW in, and recovery restores an edit's
+cells to before it whatever its action. Edits apply to FLAG whatever flag
+version the panel shows. The canvas draws selections (`static/wf/selection.mjs`
 for the gestures, `select.mjs` for the cell rule, `flagtool.mjs` for the
 wiring); `select.mjs` must agree with `flagging.rasterise` cell for cell,
 which `tests/js/rasterise_cases.json` pins. No single key press or gesture

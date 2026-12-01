@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Selection, confirmLabel, undoLabel, sameBaseline, scopeParams, DRAG_PX } from "../../src/surfvis/web/static/wf/selection.mjs";
+import {
+  Selection,
+  canApply,
+  carryOnSwitch,
+  confirmLabel,
+  undoLabel,
+  sameBaseline,
+  scopeParams,
+  startingAction,
+  DRAG_PX,
+} from "../../src/surfvis/web/static/wf/selection.mjs";
 
 // One cell per 10 px, slot axis pointing down the screen (as near enough for these tests).
 const toScreen = (t, c) => ({ x: c * 10, y: t * 10 });
@@ -123,12 +133,52 @@ test("a drag that never touches the plane selects nothing", () => {
 
 test("labels", () => {
   assert.equal(
-    confirmLabel({ cells: 1500, newly_flagged: 1234, correlations: ["XX", "YY"] }),
+    confirmLabel({ cells: 1500, changes: 1234, correlations: ["XX", "YY"] }),
     "Flag 1,234 new cells (1,500 selected) on XX, YY",
   );
-  assert.match(confirmLabel({ cells: 10, newly_flagged: 0, correlations: ["XX"] }), /^Nothing new to flag/);
-  assert.equal(undoLabel({ antennas: ["m000", "m001"], scan: 3, newly_flagged: 1234 }), "Undo m000–m001, scan 3, 1,234 cells");
-  assert.equal(undoLabel({ antennas: ["m004", "m004"], scan: 1, newly_flagged: 72 }), "Undo m004 auto, scan 1, 72 cells");
+  assert.match(confirmLabel({ cells: 10, changes: 0, correlations: ["XX"] }), /^Nothing new to flag/);
+  assert.equal(undoLabel({ antennas: ["m000", "m001"], scan: 3, changes: 1234 }), "Undo m000–m001, scan 3, 1,234 cells");
+  assert.equal(undoLabel({ antennas: ["m004", "m004"], scan: 1, changes: 72 }), "Undo m004 auto, scan 1, 72 cells");
+});
+
+test("unflag labels name the action, so a confirm button can never be mistaken for a flag", () => {
+  const dry = { action: "unflag", cells: 1500, correlations: ["XX", "YY"] };
+  assert.equal(confirmLabel({ ...dry, changes: 1234 }), "Unflag 1,234 flagged cells (1,500 selected) on XX, YY");
+  assert.match(confirmLabel({ ...dry, changes: 0 }), /^Nothing to unflag/);
+  assert.equal(confirmLabel({ ...dry, changes: null, baselines: 28 }), "Unflag up to 1,500 cells on XX, YY · 28 baselines");
+  assert.equal(
+    undoLabel({ action: "unflag", antennas: ["m000", "m001"], scan: 3, changes: 12 }),
+    "Undo unflag of m000–m001, scan 3, 12 cells",
+  );
+});
+
+test("Enter writes only on a count for the action that will be written", () => {
+  const ready = { busy: false, mode: "pending", dry: { action: "flag", changes: 12 }, action: "flag", backupReady: true, disabled: "" };
+  assert.ok(canApply(ready));
+  assert.ok(canApply({ ...ready, dry: { action: "unflag", changes: 3 }, action: "unflag" }));
+  assert.ok(canApply({ ...ready, dry: { action: "flag", changes: null } }), "an uncounted large selection may be written");
+  // Switched to unflag while the flag count still stands (the recount is in flight).
+  assert.ok(!canApply({ ...ready, action: "unflag" }));
+  assert.ok(!canApply({ ...ready, dry: { action: "unflag", changes: 3 } }));
+  assert.ok(!canApply({ ...ready, dry: null }), "no count yet");
+  assert.ok(!canApply({ ...ready, dry: { action: "flag", changes: 0 } }), "nothing to change");
+  assert.ok(!canApply({ ...ready, busy: true }));
+  assert.ok(!canApply({ ...ready, mode: "drawing" }));
+  assert.ok(!canApply({ ...ready, backupReady: false }));
+  assert.ok(!canApply({ ...ready, disabled: "Flagging needs serve --allow-flagging." }));
+});
+
+test("a carried selection keeps its action to the next baseline; a switch moves only a pending one", () => {
+  const carried = { scan: "0/0/1", vertices: [[0, 0]], action: "unflag" };
+  assert.equal(startingAction(carried, "0/0/1"), "unflag", "arrow must not flag what was being unflagged");
+  assert.equal(startingAction(carried, "0/0/2"), "flag", "another scan starts on flag");
+  assert.equal(startingAction(null, "0/0/1"), "flag");
+  assert.equal(startingAction({ ...carried, action: undefined }, "0/0/1"), "flag");
+  assert.equal(carryOnSwitch(carried, "pending", "flag").action, "flag");
+  assert.equal(carried.action, "unflag", "not mutated");
+  // Applied, still carried for arrow-Enter: "u" with nothing pending must not change it.
+  assert.equal(carryOnSwitch(carried, "idle", "flag"), carried);
+  assert.equal(carryOnSwitch(null, "pending", "flag"), null);
 });
 
 test("an edit is on the panel's baseline in either order, in the same partition", () => {
@@ -140,7 +190,7 @@ test("an edit is on the panel's baseline in either order, in the same partition"
 });
 
 test("wider scopes: labels, which panels an edit covers, and the /flag fields", () => {
-  const antenna = { antennas: ["m000", "m002"], scope: "antenna", scope_antennas: ["m002"], scan: 1, newly_flagged: 9, field: 0, spw: 0 };
+  const antenna = { antennas: ["m000", "m002"], scope: "antenna", scope_antennas: ["m002"], scan: 1, changes: 9, field: 0, spw: 0 };
   const all = { ...antenna, scope: "all", scope_antennas: [] };
   assert.equal(undoLabel(antenna), "Undo every baseline of m002, scan 1, 9 cells");
   assert.equal(undoLabel(all), "Undo all baselines, scan 1, 9 cells");
@@ -150,11 +200,11 @@ test("wider scopes: labels, which panels an edit covers, and the /flag fields", 
   assert.ok(!sameBaseline(antenna, ctx, "m001", "m005"));
   assert.ok(sameBaseline(all, ctx, "m001", "m005"));
   assert.ok(!sameBaseline(all, { ...ctx, scan: 2 }, "m001", "m005"));
-  assert.match(confirmLabel({ cells: 20, newly_flagged: 20, correlations: ["XX"], baselines: 28 }), /· 28 baselines$/);
-  assert.doesNotMatch(confirmLabel({ cells: 20, newly_flagged: 20, correlations: ["XX"], baselines: 1 }), /baselines/);
+  assert.match(confirmLabel({ cells: 20, changes: 20, correlations: ["XX"], baselines: 28 }), /· 28 baselines$/);
+  assert.doesNotMatch(confirmLabel({ cells: 20, changes: 20, correlations: ["XX"], baselines: 1 }), /baselines/);
   // Too large for the server to read FLAG while counting: the cells selected, and still confirmable.
   assert.equal(
-    confirmLabel({ cells: 2e9, newly_flagged: null, correlations: ["XX"], baselines: 2016 }),
+    confirmLabel({ cells: 2e9, changes: null, correlations: ["XX"], baselines: 2016 }),
     "Flag up to 2,000,000,000 cells on XX · 2,016 baselines",
   );
   assert.deepEqual(scopeParams("baseline"), { baselines: "baseline" });

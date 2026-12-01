@@ -49,10 +49,12 @@ class FlagRequest(BaseModel):
     # baseline in the scan.
     baselines: Literal["baseline", "antenna", "all"] = "baseline"
     antenna: int | None = Field(default=None, ge=0)
+    # Set FLAG on the selected cells, or clear it (and FLAG_ROW on their rows).
+    action: Literal["flag", "unflag"] = "flag"
     # The panel's settings the selection was drawn on. A gain table can change
-    # which correlations a product reads; a flag version means the picture is
-    # not FLAG, so a selection drawn on it is refused.
-    # Unset means the term chi2 used, as on /waterfall.
+    # which correlations a product reads. Unset means the term chi2 used, as
+    # on /waterfall. The flag version shown (or "none") does not matter: an
+    # edit always applies to FLAG, and is counted against it.
     gtable: str | None = None
     flagversion: str = ""
     dry_run: bool = False
@@ -597,14 +599,8 @@ def create_app(
     @app.post("/flag")
     @profiling.cprofiled
     def flag(req: FlagRequest):
-        """Flag the cells inside a polygon on one baseline, or count them with ``dry_run``."""
+        """Flag or unflag the cells inside a polygon on one baseline, or count them with ``dry_run``."""
         flagger_ = _flagger()
-        if req.flagversion:
-            shows = "no flags" if req.flagversion == msdata.NO_FLAGS else f"flag version {req.flagversion!r}"
-            raise HTTPException(
-                status_code=409,
-                detail=f"This waterfall shows {shows}, not FLAG; switch flags to FLAG (current) to flag.",
-            )
         try:
             group = store.group(req.field, req.spw, req.scan)
         except (KeyError, IndexError, FileNotFoundError) as exc:
@@ -636,6 +632,7 @@ def create_app(
                 scope=req.baselines,
                 antenna=antenna,
                 product=req.product,
+                action=req.action,
             )
             return {**result, "correlations": [labels[i] for i in corr_idx]}
         except BackupPendingError as exc:

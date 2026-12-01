@@ -89,6 +89,9 @@
     </div>
     {% if flagging %}
     <div class="wf-bar wf-flagbar">
+      <span class="wf-action" role="group" aria-label="What a selection does (u switches)">
+        <button type="button" class="wf-button" data-action="flag" aria-pressed="true" title="Selections set FLAG (u switches)">Flag</button><button type="button" class="wf-button" data-action="unflag" aria-pressed="false" title="Selections clear FLAG, including flags other tools set (u switches)">Unflag</button>
+      </span>
       <label class="wf-check" title="Flag every correlation of the baseline, not only those the plotted product is formed from">
         <input type="checkbox" class="wf-allcorr" checked> all correlations</label>
       <label class="wf-check" title="Which baselines of this scan a selection is applied to">baselines
@@ -105,7 +108,7 @@
     <div class="plot loading" data-label="Reading visibilities&hellip;">
       <canvas class="wf-canvas" aria-label="Waterfall for {% if auto %}the auto-correlation of {{ name1 }}{% else %}baseline {{ name1 }} to {{ name2 }}{% endif %}"></canvas>
     </div>
-    <p class="axis wf-readout">wheel: zoom &middot; shift-drag or middle-drag: pan &middot; 0: reset{% if flagging %} &middot; drag: rectangle &middot; click: polygon &middot; Enter: close, then flag &middot; Esc: cancel &middot; Ctrl/Cmd-Z: undo{% endif %}</p>
+    <p class="axis wf-readout">wheel: zoom &middot; shift-drag or middle-drag: pan &middot; 0: reset{% if flagging %} &middot; drag: rectangle &middot; click: polygon &middot; Enter: close, then apply &middot; u: flag/unflag &middot; Esc: cancel &middot; Ctrl/Cmd-Z: undo{% endif %}</p>
   </div>
   {% endif %}
 </div>

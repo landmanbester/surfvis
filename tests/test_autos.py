@@ -134,7 +134,7 @@ def test_flagging_an_auto_touches_only_its_rows(autos_zarr, tmp_path):
     out = client.post(
         "/flag", json={"field": 0, "spw": 0, "scan": 1, "p": 4, "q": 4, "product": "XX", "vertices": vertices}
     ).json()
-    assert out["newly_flagged"] == 3 * 6 * 4
+    assert out["changes"] == 3 * 6 * 4
     assert out["description"].startswith("m004 auto ")
 
     with table(ms, ack=False) as t:

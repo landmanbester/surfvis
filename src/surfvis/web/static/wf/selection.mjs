@@ -143,9 +143,14 @@ export function confirmLabel(dry) {
   const n = (v) => v.toLocaleString("en-US");
   const on = dry.correlations?.length ? ` on ${dry.correlations.join(", ")}` : "";
   const over = dry.baselines > 1 ? ` · ${n(dry.baselines)} baselines` : "";
-  if (dry.newly_flagged === null) return `Flag up to ${n(dry.cells)} cells${on}${over}`;
-  if (!dry.newly_flagged) return `Nothing new to flag (${n(dry.cells)} selected, all flagged already)${over}`;
-  return `Flag ${n(dry.newly_flagged)} new cells (${n(dry.cells)} selected)${on}${over}`;
+  if (dry.action === "unflag") {
+    if (dry.changes === null) return `Unflag up to ${n(dry.cells)} cells${on}${over}`;
+    if (!dry.changes) return `Nothing to unflag (${n(dry.cells)} selected, none flagged)${over}`;
+    return `Unflag ${n(dry.changes)} flagged cells (${n(dry.cells)} selected)${on}${over}`;
+  }
+  if (dry.changes === null) return `Flag up to ${n(dry.cells)} cells${on}${over}`;
+  if (!dry.changes) return `Nothing new to flag (${n(dry.cells)} selected, all flagged already)${over}`;
+  return `Flag ${n(dry.changes)} new cells (${n(dry.cells)} selected)${on}${over}`;
 }
 
 // What an edit covered, in words: a baseline, an antenna's baselines or all.
@@ -158,7 +163,8 @@ function where(edit) {
 
 // The undo button's label for an edit summary from the server.
 export function undoLabel(edit) {
-  return `Undo ${where(edit)}, scan ${edit.scan}, ${edit.newly_flagged.toLocaleString("en-US")} cells`;
+  const what = edit.action === "unflag" ? "unflag of " : "";
+  return `Undo ${what}${where(edit)}, scan ${edit.scan}, ${edit.changes.toLocaleString("en-US")} cells`;
 }
 
 // Whether an edit covered the baseline a panel shows, whichever order the panel names it in.
@@ -168,6 +174,29 @@ export function sameBaseline(edit, ctx, name1, name2) {
   if (edit.scope === "antenna") return [name1, name2].includes(edit.scope_antennas[0]);
   const [a, b] = edit.antennas;
   return (a === name1 && b === name2) || (a === name2 && b === name1);
+}
+
+// Whether Enter (or the confirm button) may write the pending selection.
+// The count must be for the action that will be written: after a switch,
+// the old action's count stands until the recount arrives, and writing on
+// it would apply one action under the other's label and number.
+export function canApply({ busy, mode, dry, action, backupReady, disabled }) {
+  return !busy && !disabled && mode === "pending" && !!dry && dry.action === action && dry.changes !== 0 && !!backupReady;
+}
+
+// The carried selection after the action switches to next. Only a pending
+// selection takes the new action; one already applied (still carried, for
+// arrow-Enter) keeps the action it was applied with, so arrow-Enter repeats it.
+export function carryOnSwitch(carried, mode, next) {
+  if (!carried || mode !== "pending") return carried;
+  return { ...carried, action: next };
+}
+
+// The action a new panel starts on: a selection carried within its scan
+// brings its own (arrow-Enter must not flag what was being unflagged);
+// anything else starts on flag.
+export function startingAction(carried, scan) {
+  return carried && carried.scan === scan ? carried.action || "flag" : "flag";
 }
 
 // The /flag fields for the scope menu's value: "baseline", "antenna:<index>" or "all".
