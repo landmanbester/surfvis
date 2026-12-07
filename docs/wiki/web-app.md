@@ -87,7 +87,7 @@ Verified against the `0.4.0a*` line pinned in `pyproject.toml` (see
   can be addressed by integer ids via `partition_key` — no name lookup, no
   boolean filtering over `scan_name`.
 - **xarray-ms is pinned to a commit of its `write-support` branch**
-  (`0.4.0-alpha.16`, unreleased); see CLAUDE.md for why and when to unpin.
+  (`0.4.0-alpha.16`, unreleased); see AGENTS.md for why and when to unpin.
 - **Column names are MSv4 inside, MSv2 on screen.** xarray-ms's standard data groups are `base`
   (`DATA` → `VISIBILITY`), `corrected` (`CORRECTED_DATA` →
   `VISIBILITY_CORRECTED`) and `model` (`MODEL_DATA` → `VISIBILITY_MODEL`),

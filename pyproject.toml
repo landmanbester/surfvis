@@ -100,7 +100,7 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 120
 target-version = "py310"
-# ruff 0.16+ formats Python code blocks embedded in Markdown. CLAUDE.md and
+# ruff 0.16+ formats Python code blocks embedded in Markdown. AGENTS.md and
 # README snippets are illustrative fragments (e.g. aligned comments) that ruff
 # would rewrite, so keep the formatter to real Python files only.
 extend-exclude = ["*.md"]

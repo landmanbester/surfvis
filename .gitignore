@@ -46,3 +46,7 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# Per-developer agent setup. The shared guide is AGENTS.md (+ .agents/).
+CLAUDE.md
+.claude/

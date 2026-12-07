@@ -20,7 +20,7 @@ repo — do not cite them.
 **Verification contract:** every page's frontmatter carries
 `last_verified_commit` — the commit its claims were last checked against.
 To assess staleness: `git diff <stamp>..HEAD -- <files the page covers>`.
-Maintenance rule (also in `CLAUDE.md`): if your change invalidates or extends
+Maintenance rule (also in `AGENTS.md`): if your change invalidates or extends
 a page, update the page and refresh its stamp **in the same session**.
 
 ## Pages
@@ -36,7 +36,7 @@ a page, update the page and refresh its stamp **in the same session**.
 ## Not covered here
 
 - **How to edit this codebase** (linting, commit format, Typer patterns):
-  `.claude/rules/*.md` — harness instructions, kept separately.
+  `.agents/rules/*.md` — harness instructions, kept separately.
 - **hip-cargo's own machinery** (container fallback internals, GPU
   passthrough, remote URIs, the `_container_image.py` contract):
   [hip-cargo's wiki](https://github.com/landmanbester/hip-cargo/tree/main/docs/wiki).
