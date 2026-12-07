@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to AI coding agents when working with code in this repository.
 
 ## Project Overview
 
@@ -366,9 +366,9 @@ refresh its `last_verified_commit` (`git rev-parse --short HEAD`) and
 
 | Rule file | Read it when editing |
 |---|---|
-| `.claude/rules/architecture.md` | `src/surfvis/**` — package layout, install modes, container fallback, cab generation. |
-| `.claude/rules/python-standards.md` | any `**/*.py` — type hints, lazy imports, Typer syntax, hip-cargo types. |
-| `.claude/rules/testing-and-ci.md` | `tests/**` or `.github/workflows/**` — round-trip tests, dev workflow, commits. |
+| `.agents/rules/architecture.md` | `src/surfvis/**` — package layout, install modes, container fallback, cab generation. |
+| `.agents/rules/python-standards.md` | any `**/*.py` — type hints, lazy imports, Typer syntax, hip-cargo types. |
+| `.agents/rules/testing-and-ci.md` | `tests/**` or `.github/workflows/**` — round-trip tests, dev workflow, commits. |
 
 Commits follow Conventional Commits; the changelog is generated from them by
 git-cliff, and a `commit-msg` hook enforces the prefixes.
