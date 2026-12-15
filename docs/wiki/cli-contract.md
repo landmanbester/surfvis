@@ -3,8 +3,8 @@ type: reference
 title: CLI, cab and core contract
 description: How src/surfvis/cli, src/surfvis/cabs and src/surfvis/core stay in agreement, and the hip-cargo quirks this repo routes around.
 tags: [cli, cabs, typer, stimela, round-trip]
-timestamp: 2026-09-18
-last_verified_commit: 57c55fc
+timestamp: 2026-12-15
+last_verified_commit: 5bf9f57
 ---
 
 # CLI, cab and core contract
@@ -21,43 +21,50 @@ Source: `src/surfvis/cli/*.py` (wrappers), `src/surfvis/cabs/*.yml`
 | `cabs/<cmd>.yml` | — | `hip-cargo generate-cabs`, never by hand |
 | `core/<cmd>.py` | numpy, dask, daskms, matplotlib, pyrap, numba | Hand-written |
 
-`cli/` must stay importable with only the lightweight install
-(`pip install surfvis`). It lazy-imports `core/` inside
-`try/except ImportError`; on failure `run_in_container()` re-runs the command
-inside `ghcr.io/ratt-ru/surfvis:<tag>`. Never add a heavy import to `cli/` or
-to `cli/__init__.py`.
+The lightweight install must be able to import `cli/`. The four batch
+wrappers use `hip-cargo~=0.5.0` and import the UPath-backed `MS` and
+`Directory` types from `hip_cargo`. Parsing a URI does not give casacore
+remote access to a Measurement Set.
+
+Each wrapper builds one `params` dict. With `--backend auto`, hip-cargo checks
+the required extras and remote paths, then the wrapper imports the core
+module. A dependency `ImportError` in those steps prints a diagnostic to stderr
+and triggers container fallback. Native mode and errors importing surfvis
+itself always re-raise. The call to `<cmd>_core(**params)` runs outside the
+handler so an error during execution cannot cause a second run.
+`serve.py` is hand-written and has no cab or fallback.
 
 `utils/chisq.py` and `utils/plotting.py` are heavy too. They are imported from
 `core/` only.
 
 ## Round-trip is the contract
 
-`tests/test_roundtrip.py` runs `generate-cabs` then `generate-function` on each
-`cli/*.py` and asserts the regenerated source is **byte-identical**. Practical
-consequence: the committed `cli/*.py` files are exactly what
-`hip-cargo generate-function` emits. When you change a CLI signature, the
-reliable procedure is:
+`tests/test_roundtrip.py` discovers commands and checks the committed files
+in both directions. It compares parsed cab YAML and checks regenerated Python
+byte for byte. Missing or orphaned cabs, incorrect CLI names or callbacks and incompatible
+core parameter names also fail the suite. `tests/test_precommit.py` keeps the
+Ruff hook revision aligned with the version in `uv.lock`.
+
+To change a signature, set `cmd` to the module name and follow this loop.
 
 ```bash
-# 1. edit src/surfvis/cli/<cmd>.py by hand
-uv run hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs
+cmd=chi2
+# 1. edit src/surfvis/cli/$cmd.py by hand
+uv run --no-sync hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs
 # 2. regenerate the wrapper from the cab and adopt it verbatim
-uv run hip-cargo generate-function --cab-file src/surfvis/cabs/<cmd>.yml \
-    --output-file src/surfvis/cli/<cmd>.py --config-file pyproject.toml
+uv run --no-sync hip-cargo generate-function --cab-file src/surfvis/cabs/$cmd.yml \
+    --output-file src/surfvis/cli/$cmd.py --config-file pyproject.toml
 # 3. regenerate cabs again (the adopted file may reflow help strings)
-uv run hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs
+uv run --no-sync hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs
 uv run pytest tests/test_roundtrip.py
 ```
 
-Add a `test_roundtrip_<cmd>` case for every new command.
+Register new commands in `cli/__init__.py`. Discovery is automatic.
 
-### Which side you write is free; the dialect is not
+### CLI dialect
 
-A cab and a CLI module are two renderings of one definition, and hip-cargo
-generates either from the other. **Writing the YAML cab and generating the CLI
-is the simpler direction and the recommended one** — the procedure above is for
-when you would rather edit Python. What you cannot do is hand-edit the
-generated side and stop there.
+A cab and a CLI module are two renderings of one definition. Hip-cargo
+generates either from the other.
 
 That bijection is why the writable language is closed: a typer construct with no
 cab representation cannot survive the round trip. `typer.Argument` and
@@ -74,36 +81,16 @@ function, where `ms` genuinely is the first positional argument.
 Upstream reference: hip-cargo's
 [`docs/wiki/cli-dialect.md`](https://github.com/landmanbester/hip-cargo/blob/main/docs/wiki/cli-dialect.md).
 
-## Help strings: what still breaks
+## Help strings
 
-`format_info_fields` rewrites each `info:` value as text after `safe_dump` has
-already quoted it, splitting it into one line per sentence. It re-derives the
-quoting from a heuristic, so some help strings emerge wrong. Verified against
-hip-cargo 0.4.0, one parameter per case, `generate-cabs` run end to end:
-
-| `help=` | Result |
-|---|---|
-| `"Options are as follows:"` | **silent** — `info` loads as a *dict*, `{'Options are as follows': None}` |
-| `"Angle in degrees (°). Second sentence."` | **silent** — `info` is `'Angle in degrees (\xB0). Second sentence.'` |
-| `"Weights column. Options are as follows:"` | raises `ValueError` |
-| `"Use channel #3. Second sentence."` | raises |
-| `"- leading dash. Second sentence."` | raises |
-
-The two silent rows are the hazard; the rest fail loudly at generation, which is
-the `yaml.safe_load` guard doing its job. **Non-ASCII is the one most likely to
-bite here** — `safe_dump` defaults to `allow_unicode=False`, so `°`, `λ` and `μ`
-come back as a double-quoted scalar and the escape survives into the cab. Radio
-astronomy help text reaches for those characters.
-
-A colon is safe in a single-sentence help, and an apostrophe alongside it now
-round-trips correctly (it used to emerge as `don''t`) -- `--i` and `--j` carry
-their original `"Antenna 1: ..."` phrasing again. Ending a help string with a
-colon is not safe.
+Hip-cargo 0.5.0 preserves Unicode such as `°`, `λ` and `μ` in cab help.
+The former failure cases for a trailing colon, a channel number preceded
+by a hash and a leading dash also load back as the original strings.
 
 ## A fixed quirk worth keeping the shape of
 
 `= -1` in a CLI signature used to emit `default: '-1'` — a string under
-`dtype: int`. That was hip-cargo #109 and is fixed in 0.4.0. surfvis
+`dtype: int`. That was landmanbester/hip-cargo#109 and is fixed in 0.4.0. surfvis
 keeps `| None = None` for every "unset" sentinel (`--i`, `--j`, `--scale`,
 `--ntimes`) regardless, because it is the honest expression of "not set" and it
 makes the cab nullable rather than sentinel-valued. The core functions still
@@ -129,9 +116,13 @@ lines keep working.
 
 ## Image tag lifecycle
 
-`src/surfvis/_container_image.py` is the single source of truth. On a feature
-branch, set the tag to the branch name by hand; the `update-cabs` workflow
-resets it to `latest` on merge to `master`; `tbump` writes the semantic version
-during a release. The tag appears in every cab's `image:` field, so cabs must be
-regenerated whenever it changes — both the pre-commit hook and `tbump.toml` do
-this for you.
+`src/surfvis/_container_image.py` supplies the image tag for every cab.
+Agents leave it unchanged. The maintainer can set a branch tag and dispatch
+`gh workflow run publish-container.yml --ref <branch>` to build it on demand.
+Slashes become dashes, so `feat/x` publishes as `:feat-x`.
+
+Where the workflows are enabled, pushes to `master` publish `:latest` and
+`update-cabs` resets the tag to `latest`. The fork disables both workflows.
+For releases, `tbump` sets the version and regenerates cabs before committing.
+The amd64 image installs the locked `full` and `web` extras. It needs Git
+while `xarray-ms` is pinned to a commit.

@@ -2,11 +2,16 @@
 type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
-timestamp: 2026-11-29
-last_verified_commit: 8a94270
+timestamp: 2026-12-15
+last_verified_commit: 5bf9f57
 ---
 
 # Wiki changelog
+
+## 2026-12-15 — hip-cargo 0.5.0 (verified at `5bf9f57`)
+
+- Updated [the CLI contract](cli-contract.md) for dependency checks, fallback,
+  round-trip discovery, YAML help strings and on-demand branch images.
 
 ## 2026-11-29 — unflagging (verified at `8a94270`)
 

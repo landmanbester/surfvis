@@ -25,9 +25,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    # 0.4.0 carries the cab-emission fixes (#109, #110) and the dialect
-    # rejections (#112, #113) these CLI modules were written against.
-    "hip-cargo>=0.4.0",
+    # Generated wrappers use the path types exported by 0.5. Stay on the
+    # 0.5 series until the wrappers are ported to the 0.6 API.
+    "hip-cargo~=0.5.0",
 ]
 
 # Lightweight install (default):  pip install surfvis
@@ -94,7 +94,7 @@ prerelease = "allow"
 [build-system]
 # NOTE: This uv_build constraint is intentionally aligned with hip-cargo's own pyproject.toml.
 # If you bump uv_build in hip-cargo, update this template constraint to match.
-requires = ["uv_build>=0.8.3,<0.13.0"]
+requires = ["uv_build>=0.8.3,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.ruff]

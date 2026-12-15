@@ -50,7 +50,7 @@ cmd = "python -c \"import re; p = 'src/surfvis/_container_image.py'; t = open(p)
 
 [[before_commit]]
 name = "Regenerate cab definitions with release version"
-cmd = "hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs"
+cmd = "uv run --no-sync hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs"
 
 [[before_commit]]
 name = "Stage updated cab definitions"

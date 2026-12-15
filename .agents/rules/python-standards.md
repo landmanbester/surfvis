@@ -34,10 +34,10 @@ lightweight install fast and lets the container-fallback pattern work (see
   `hip_cargo`, with their matching `parse_list_*` parsers. Typer cannot natively
   handle variable-length lists as a single option; these `NewType` wrappers wrap
   `str` for Typer but parse into `list[int]` etc. at runtime.
-- **UPath-backed path types:** `File`, `Directory`, `MS`, `URI` are
-  `NewType(..., UPath)`. Generated CLIs use `parser=parse_upath` so the same
-  signature accepts local paths and remote URIs. User functions receive a
-  `universal_pathlib.UPath` and call `.open()` / `.exists()` directly.
+- **UPath-backed path types** are imported from `hip_cargo`. Never declare
+  `File`, `Directory`, `MS` or `URI` locally. Generated wrappers pair them with
+  `parser=parse_upath`, which returns a `upath.UPath`. Check the core library
+  supports the protocol before advertising remote access.
 - **The `stimela` metadata dict:** `Annotated[..., StimelaMeta(...)]` overrides
   inferred cab metadata. Use `StimelaMeta(skip=True)` to exclude a parameter from
   the generated cab YAML entirely.

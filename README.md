@@ -29,9 +29,11 @@ To run natively instead, install the heavy dependencies
 pip install 'surfvis[full]'
 ```
 
-Every command takes `--backend` (`auto`, `native`, `apptainer`, `singularity`,
-`docker`, `podman`) and `--always-pull-images`. `auto` tries native execution
-and falls back to a container when the heavy imports are missing.
+The four batch commands take `--backend` (`auto`, `native`, `apptainer`,
+`singularity`, `docker`, `podman`) and `--always-pull-images`. In `auto` mode,
+a missing dependency during startup prints a diagnostic and triggers container
+fallback. Once execution starts, errors propagate without retrying the command.
+`surfvis serve` requires the `full` and `web` extras.
 
 ## Usage
 
@@ -469,18 +471,21 @@ Requires [uv](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/ratt-ru/surfvis.git
 cd surfvis
-uv sync --group dev --group test
+uv sync --all-extras --group dev --group test
 uv run pre-commit install --hook-type pre-commit --hook-type commit-msg
 ```
 
-The CLI wrappers under `src/surfvis/cli/` and the cab YAML under
-`src/surfvis/cabs/` must stay in agreement — `tests/test_roundtrip.py` enforces
-that they round-trip byte-identically. After changing a CLI signature:
+CI runs the full test suite on Python 3.11 and 3.13. For a lightweight
+environment, omit `--all-extras`. Measurement Set tests will skip.
+
+`tests/test_roundtrip.py` checks the generated wrappers and cabs in both
+directions. After changing a CLI signature, follow the
+[regeneration steps](docs/wiki/cli-contract.md#round-trip-is-the-contract),
+then run the checks locally.
 
 ```bash
 uv run ruff format . && uv run ruff check . --fix
-uv run hip-cargo generate-cabs --module 'src/surfvis/cli/*.py' --output-dir src/surfvis/cabs
-uv run pytest
+uv run --all-extras --group test pytest
 ```
 
 The pre-commit hook regenerates cabs for you. `docs/wiki/` is the canonical
