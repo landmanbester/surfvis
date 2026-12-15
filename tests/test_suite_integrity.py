@@ -2,10 +2,8 @@
 
 Everything touching a Measurement Set needs the ``[full,web]`` extras. Without
 them the heavy modules skip at *import*, which pytest reports as a single skip
-per module -- a lightweight run reports a handful of passes and skips, not
-the dozens of tests that did not run. CI installs the lightweight package by
-design, so a green CI run proves less than it looks, and tests could be
-deleted or quietly defanged without anything noticing.
+per module. CI runs the full suite, but a local lightweight run can hide
+dozens of missing tests behind a handful of skips.
 
 These checks are static: they parse the test files rather than inspecting the
 running session, so they hold however pytest was invoked, and they run in both
@@ -30,10 +28,11 @@ EXPECTED = {
     "test_recompute.py": (8, 8),
     "test_install.py": (2, 0),
     "test_planes.py": (9, 0),
+    "test_precommit.py": (1, 0),
     "test_products.py": (9, 0),
     "test_js.py": (1, 0),
     "test_rasterise.py": (7, 0),
-    "test_roundtrip.py": (4, 0),
+    "test_roundtrip.py": (7, 0),
     "test_suite_integrity.py": (3, 0),
     "test_web.py": (41, 41),
 }

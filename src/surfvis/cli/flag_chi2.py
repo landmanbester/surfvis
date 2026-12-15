@@ -1,16 +1,14 @@
-from pathlib import Path
-from typing import Annotated, Literal, NewType
+from typing import Annotated, Literal
 
 import typer
 from hip_cargo import (
+    MS,
     ListInt,
     StimelaMeta,
     parse_list_int,
     parse_upath,
     stimela_cab,
 )
-
-MS = NewType("MS", Path)
 
 
 @stimela_cab(
@@ -118,47 +116,36 @@ def flag_chi2(
     """
     Flag data with a per-visibility chi-squared above a threshold.
     """
+    params = dict(
+        ms=ms,
+        rcol=rcol,
+        wcol=wcol,
+        fcol=fcol,
+        flag_above=flag_above,
+        nthreads=nthreads,
+        nrows=nrows,
+        nfreqs=nfreqs,
+        use_corrs=use_corrs,
+        respect_ants=respect_ants,
+    )
+
     if backend == "native" or backend == "auto":
+        # Only a missing install falls back to the container, so only the
+        # imports and the pre-flight are guarded; the core call is not.
         try:
-            # Pre-flight must_exist for remote URIs before dispatching.
-            from hip_cargo.utils.runner import preflight_remote_must_exist  # noqa: E402
+            from hip_cargo.utils.runner import preflight  # noqa: E402
 
-            preflight_remote_must_exist(
-                flag_chi2,
-                dict(
-                    ms=ms,
-                    rcol=rcol,
-                    wcol=wcol,
-                    fcol=fcol,
-                    flag_above=flag_above,
-                    nthreads=nthreads,
-                    nrows=nrows,
-                    nfreqs=nfreqs,
-                    use_corrs=use_corrs,
-                    respect_ants=respect_ants,
-                ),
-            )
-
-            # Lazy import the core implementation
+            # Check the extras this run needs and remote must_exist URIs before any work.
+            preflight(flag_chi2, params)
             from surfvis.core.flag_chi2 import flag_chi2 as flag_chi2_core  # noqa: E402
-
-            # Call the core function with all parameters
-            flag_chi2_core(
-                ms,
-                rcol=rcol,
-                wcol=wcol,
-                fcol=fcol,
-                flag_above=flag_above,
-                nthreads=nthreads,
-                nrows=nrows,
-                nfreqs=nfreqs,
-                use_corrs=use_corrs,
-                respect_ants=respect_ants,
-            )
-            return
-        except ImportError:
-            if backend == "native":
+        except ImportError as exc:
+            # A failed import from this package is a bug, not a missing install.
+            if backend == "native" or (exc.name or "").split(".")[0] == "surfvis":
                 raise
+            typer.echo(f"Cannot run natively ({exc!r}); falling back to a container.", err=True)
+        else:
+            flag_chi2_core(**params)
+            return
 
     # Resolve container image from installed package metadata
     from hip_cargo.utils.config import get_container_image  # noqa: E402
@@ -170,18 +157,7 @@ def flag_chi2(
 
     run_in_container(
         flag_chi2,
-        dict(
-            ms=ms,
-            rcol=rcol,
-            wcol=wcol,
-            fcol=fcol,
-            flag_above=flag_above,
-            nthreads=nthreads,
-            nrows=nrows,
-            nfreqs=nfreqs,
-            use_corrs=use_corrs,
-            respect_ants=respect_ants,
-        ),
+        params,
         image=image,
         backend=backend,
         always_pull_images=always_pull_images,
