@@ -12,10 +12,18 @@
   </div>
 
   <form class="controls sub"
-        hx-get="/waterfall" hx-target="#waterfall" hx-trigger="change">
+        hx-get="/waterfall" hx-sync="#waterfall:replace" hx-target="#waterfall" hx-trigger="change">
     {% for key, value in base.items() %}
     <input type="hidden" name="{{ key }}" value="{{ value }}">
     {% endfor %}
+    {% if scan_count > 1 %}
+    <label>Waterfall
+      <select name="overview"{% if overview %} class="keep"{% endif %}>
+        <option value="false"{% if not overview %} selected{% endif %}>Scan {{ base.scan }}</option>
+        <option value="true"{% if overview %} selected{% endif %}>All {{ scan_count }} scans</option>
+      </select>
+    </label>
+    {% endif %}
     <label>product
       <select name="product"{% if "product" in keep %} class="keep"{% endif %}>
         {% for name in products %}
@@ -49,7 +57,7 @@
         {% if s.gtable and s.gtable not in gtables %}<option value="{{ s.gtable }}" selected>{{ s.gtable }}</option>{% endif %}
       </select>
     </label>
-    <label>flags
+    <label>flag source
       <select name="flagversion"{% if "flagversion" in keep %} class="keep"{% endif %}>
         <option value="" {% if not s.flagversion %}selected{% endif %}>FLAG (current)</option>
         <option value="{{ no_flags }}" {% if s.flagversion == no_flags %}selected{% endif %}>none</option>
@@ -82,9 +90,26 @@
   <div class="wf" data-src="/waterfall.bin?{{ query }}"
        data-module="/static/wf/widget.mjs?v={{ static_version }}"
        {% if flagging %}data-flag="{{ flag_context|tojson|forceescape }}" data-names="{{ [name1, name2]|tojson|forceescape }}"{% endif %}>
+    <script type="application/json" class="wf-layout">{{ layout|tojson }}</script>
+    {% if overview %}
+    <div class="wf-overview">Read only · gaps between scans compressed · click a scan to open it
+      <span class="wf-progress" role="status"></span>
+      <span class="wf-scale"></span>
+    </div>
+    <div class="wf-errors" hidden></div>
+    {% endif %}
     <div class="wf-bar">
       <span class="wf-title"></span>
-      <label class="wf-check"><input type="checkbox" class="wf-flags" checked> show flags</label>
+      <label class="wf-check">Zoom
+        <select class="wf-axis">
+          <option value="both">Both axes</option>
+          <option value="time">Time only</option>
+          <option value="frequency">Frequency only</option>
+        </select>
+      </label>
+      <label class="wf-check"><input type="checkbox" class="wf-flags" checked> Flag overlay</label>
+      <label class="wf-check"><input type="checkbox" class="wf-lock" disabled> Lock colours</label>
+      <button type="button" class="wf-button wf-expand">Expand</button>
       <button type="button" class="wf-reset">Reset view</button>
     </div>
     {% if flagging %}

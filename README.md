@@ -266,10 +266,30 @@ A bar across the top of the page runs while anything is loading. The part being
 replaced dims, and plots show a spinner until they arrive; reading a waterfall
 from the MS is the slow part.
 
-**The waterfall** is drawn in the browser. The wheel zooms, shift-drag (or
-middle-drag) pans, `0` or "Reset view" resets, and hovering shows the time,
-frequency and value under the cursor. "show flags" toggles the flag overlay.
-Zooming in fetches the visible window at finer resolution.
+**Choose a baseline** using the two antenna menus and **Plot**, or click a
+heatmap cell. **Expand** hides the heatmap and histogram to give the waterfall
+more space. The antenna menus and arrow keys still work in this view.
+
+**All scans.** The waterfall menu offers all scans in the chi-squared store
+for the current field and spectral window. The heatmap stays on its selected
+scan, marked with a triangle on the waterfall. Time runs upwards, with gaps
+between scans compressed. Hover for the scan, UTC, local slot, channel,
+frequency, value and flag fraction. A grey stripe marks a missing MS row.
+
+The visible scans load progressively, starting with the selected scan when
+visible. Each band has its own time grid and gain solutions. The first
+available band supplies a common colour scale, labelled above the plot.
+Select **Lock colours** to keep the limits when comparing baselines. Changing
+field, spectral window or quantity releases the lock.
+
+**Click a band** to open that scan and its heatmap. The overview is read-only.
+Only a single scan offers manual flagging, and entering the overview discards
+any pending selection. Choose **All scans** again to return to the same view.
+
+**Zoom** with the wheel over the plot. Choose both axes, time only or frequency
+only. Shift-drag or middle-drag pans, and `0` or **Reset view** restores the full
+extent. The window follows you between baselines. **Flag overlay** toggles
+shading locally. **Flag source** changes the flags used to reduce the data.
 
 **The controls along the top** choose what you are looking at: field (listed
 by name), spw, scan, then the product. The grid covers the whole scan, every
@@ -312,7 +332,7 @@ The selected baseline stays selected. **Arrow keys** move it (up/down change
 antenna1, left/right antenna2), and changing the field, scan or product
 re-plots the same baseline there.
 
-**The controls under the waterfall** re-plot it without changing your place in
+**The waterfall controls** re-plot it without changing your place in
 the grid: product, column, model, gain table, flag version and quantity (`amp`,
 `phase`, `real` or `imag`). They default to how `chi2` formed the chi-squared,
 which is usually what you want -- you are asking "does this residual look like

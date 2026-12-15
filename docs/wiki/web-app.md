@@ -3,8 +3,8 @@ type: reference
 title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
-timestamp: 2026-11-29
-last_verified_commit: 8a94270
+timestamp: 2026-12-15
+last_verified_commit: 6c18742
 ---
 
 # Chi-squared browser
@@ -50,7 +50,7 @@ chi2.zarr/field{F}/spw{S}/scan{N}
                       serve's first recompute, absent until then (created stands in)
 ```
 
-The browser looks at one field, spw and scan at a time. `--ntimes` and
+The heatmap shows one scan. The waterfall can show all scans in the same field and spw. `--ntimes` and
 `--nfreqs` chunk the work in `chi2` (and its per-chunk PNGs), not the data
 product: stores used to keep every `(time bin, freq bin)` chunk, with bin
 bounds to outline the clicked chunk on the waterfall. That made the heatmap
@@ -116,8 +116,8 @@ Verified against the `0.4.0a*` line pinned in `pyproject.toml` (see
   `hermitian`, which is right for visibilities, weights and flags per
   channel and correlation.
 - **`time` is decoded to unix seconds** (`attrs["format"] == "unix"`). Gain
-  tables and flag versions are keyed on the MS's MJD-second `TIME`, so
-  `msdata.ms_times()` adds `MJD_UNIX_OFFSET` back before matching.
+  tables are keyed on the MS's MJD-second `TIME`, so `msdata.ms_times()`
+  adds `MJD_UNIX_OFFSET` back before matching. Saved flags use MS row numbers.
 - The partition's `polarization` coordinate already holds labels (`XX` ...),
   which is what `msdata.labels()` returns.
 - Baselines are addressed by antenna *name*, via the `baseline_antenna1_name` /
@@ -162,9 +162,8 @@ column given by its MSv4 name is translated back, so it is never listed twice.
   gains were in play.
 - **Flag version** lists CASA's `<ms>.flagversions/FLAG_VERSION_LIST`
   (`name : comment` lines) where `flags.<name>` exists. Version tables are
-  row-aligned with the main table, so the baseline's rows are found with an
-  arcae TaQL query (`Table.from_taql`, `ROWID()`) on the main table and the
-  same row numbers read from the version; `FLAG_ROW` is ORed in and grid slots
+  row-aligned with the main table. The waterfall reads the same row numbers
+  from either table using xarray-ms's existing row map. `FLAG_ROW` is ORed in and grid slots
   with no row are flagged. arcae returns these boolean columns as `uint8`, and
   wants a writable row-index array. The web layer needs no python-casacore.
   Only listed names are accepted, which also keeps the name from being a path.
@@ -177,16 +176,15 @@ column given by its MSv4 name is translated back, so it is never listed twice.
   for it if a version or "none" is asked for first), and every flag version,
   "none" and later edits share it, so switching flags shows what changes
   rather than rescaling. The limits live in `msdata._LIMITS`, outside the
-  four-entry plane LRU, so a plane evicted and read again after an edit keeps
+  byte-bounded plane LRU, so a plane evicted and read again after an edit keeps
   its first scale; only a data rewrite (`invalidate`, a new MS generation or a
   re-solved gain table) starts a new one. A baseline FLAG covers entirely scales by its data
   with no flags. `/waterfall.png` (tests only) still scales per request.
 - **The column menu lists complex columns only.** The column is corrected and
   has a model subtracted, which means nothing for `WEIGHT`.
-- **Problems are reported in the panel**, not as a broken image: the
-  `/waterfall` route runs `msdata.check()` (columns exist, product formable,
-  gains load and align, version exists) before emitting the `<img>`. If the
-  PNG still fails, the page fetches it again and shows the route's `detail`.
+- **Problems appear in the panel.** A single scan gets a preflight check
+  for columns, product, gains and flag version. The overview checks the
+  gain path against the same allow-list and reports errors per band.
 - **Choices survive a change of baseline.** The route marks each control whose
   value differs from the heatmap's default with `class="keep"`, and
   `static/app.js` adds those to a cell click's parameters in
@@ -204,7 +202,7 @@ and a misbehaving receiver show there first). When the scan's
 `autocorrelations` attr is true, or absent (an older zarr), the diagonal is
 hatched and clickable; otherwise it carries no `hx-get`. An older zarr over
 an MS without autos gets a panel saying so (`_has_auto`, from
-`msdata.baseline_rows`) rather than a broken plot.
+`msdata.has_baseline`).
 
 For the waterfall to have them, `_open_partition` passes `auto_corrs=True`:
 xarray-ms drops auto-correlations by default. On an MS without any, xarray-ms
@@ -290,11 +288,13 @@ Three layers, because the slow part is not always an htmx request:
   `htmx:afterSettle` and sets a blob URL, so a failure's JSON detail arrives
   with the response (an `onerror` handler used to re-request the URL to read
   it). The canvas waterfall fetches its own blocks and clears its wrapper's
-  `.loading` when the first one is drawn.
-- Cells inherit `hx-sync="this:replace"` from `.grid`: a new click or arrow
-  key aborts the previous waterfall request, so the outlined cell and the
-  waterfall cannot disagree. The heatmap is loaded once, by the selector
-  form's `load` trigger.
+  `.loading` when the first one is drawn. An overview displays the scan
+  layout immediately and reports progress within the panel.
+- Cells and panel controls share `hx-sync="#waterfall:replace"` so a new
+  request cancels the previous one across grid replacements. During scan
+  navigation, the browser disposes of the previous edit tool and disables
+  the old grid until the new heatmap settles. The selector form's `load`
+  trigger loads the heatmap once.
 - The scan select re-renders the selectors (`/scans`) like field and spw:
   each scan has its own time and frequency bins. Bin, product and scale are
   kept where the new scan has them.
@@ -337,7 +337,7 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   an edit drawn over a saved version or "none" applies to, and is counted
   against, FLAG (current), and the panel says so. (It was refused with 409
   until unflagging, which needs to see the cells it clears.) Rows are found with
-  `msdata.baseline_rows` (shared with the flag-version reader) and mapped to
+  `msdata.baseline_rows` and mapped to
   slots with `msdata.slot_index`. It returns the baseline's rows stored either
   way round plus a `reversed` mask; on reversed rows the chosen correlations
   are permuted by `msdata.reversed_correlations` (XY ↔ YX, RL ↔ LR), since
@@ -599,7 +599,7 @@ variable lookup. With a directory:
 
 Spans sit on the cache *misses* (`@timed` below `@lru_cache`), so a hit does
 not appear at all. The expensive ones to watch: `open_partition`,
-`scan_rows: query` (one TaQL query per scan), and the column reads.
+the column reads and, for flag edits and recompute, `scan_rows: query`.
 
 Requests are only printed when they finish, so a watchdog thread reports any
 request running longer than `STUCK` (10 s), every 10 s, with the spans it is
@@ -624,7 +624,7 @@ Second round, same MS (10.9 M rows, 64 antennas, 9 secondary columns):
 fingerprint, and `invalidate()` leaves them: rows only move when `table.dat` does.
 
 **Warm-up.** `/heatmap` calls `msdata.warm()`: one worker thread opens the
-partition and reads its scan rows while the heatmap is on screen. Only the
+partition and builds the xarray-ms index while the heatmap is on screen. Only the
 latest request runs (a queued one that was overtaken is skipped), so flicking
 through scans does not queue reads. `create_app(warm=False)` turns it off.
 With profiling on it prints `[profile] warmed field F spw S scan N: ...`.
@@ -645,7 +645,7 @@ for FixedShape columns: with 0.5.14, which carries the same code, the reopen
 took 0.06 s and the first open 23.1 s instead of 48.2 s. surfvis now pins the
 write-support commit that carries it.
 
-**What a waterfall costs now** (com08, ESO137-006, profiled 2026-11-26): a
+**Earlier single-scan measurements** (com08, ESO137-006, profiled 2026-11-26): a
 plane-cache hit 26 ms; a new baseline in a warmed scan about 5.8 s, all of it
 the two complex column reads (about 2.9 s each; FLAG 0.05 s); changing
 model, flag version or product about 2.7-3 s (one read). The reads are slow
@@ -710,24 +710,52 @@ page). `templates/_waterfall.html` renders a `.wf` root with a `<canvas>`;
 `app.js` imports `static/wf/widget.mjs` on `htmx:afterSettle` of `#waterfall`
 and calls `mount(root)`.
 
-- **Route:** `GET /waterfall.bin` takes the PNG route's query plus
-  `t0,t1,c0,c1,max_t,max_c,meta`. The plane is reduced to at most
-  `max_t x max_c` cells (`planes.py`); the first request sets `meta=true` and
-  also returns slot times and channel frequencies.
-- **Wire format:** a JSON header (version, nt, nc, window, tstep, cstep, vmin,
-  vmax, quantity, colormap, title, rect) followed by float32 values and uint8
-  flag fractions; decoded by `static/wf/format.mjs`.
-- **Modules** (`static/wf/`, node-tested via `tests/test_js.py`): `format`,
-  `luts`, `colormap` (paint), `view` (View, Latest, niceTicks, wheelFactor),
-  `widget`, and for flagging `select` (rasterise, dragRectangle),
-  `selection` (the gesture state machine) and `flagtool` (DOM wiring, not
-  node-tested).
-- **Interactions:** wheel zooms about the cursor, shift-drag or middle-drag
-  pans, `0` or Reset view resets, hover reads time, frequency, value and flag
-  percentage. After 150 ms of rest the visible window is refetched at screen
-  resolution; `Latest` discards stale responses. "show flags" repaints locally.
-  Plain left-drag and click belong to the selection tool (below), and only
-  exist with `--allow-flagging`.
+### All scans and single-scan navigation
+
+The two antenna menus use the same cell click as keyboard navigation. Expand
+hides the grid and histogram, leaving their controls and selection active.
+The waterfall menu switches between the heatmap scan and `overview=true`.
+The overview covers `Chi2Store.scan_numbers(field, spw)` in actual start-time
+order. Missing partitions are listed. A scan matching multiple partitions
+is ambiguous and rejected.
+
+- `/waterfall` embeds the channel frequencies and per-scan UTC times in
+  `.wf-layout`. `msdata.waterfall_layout` reads the existing MS structure
+  via `CommonStoreArgs` and the open dataset's encoding. This depends on the
+  pinned xarray-ms backend. If the MS lacks the selected scan, another scan
+  supplies the layout and menus while the selected matrix still defines
+  antenna names and defaults. The 32-entry
+  partition cache holds lazy datasets.
+- `_baseline_flags` takes one column of the partition's `row_map`, skips
+  negative entries and uses `flipped` for the cross-hand swap. Boolean
+  indexing gives arcae writable row IDs. Missing row slots are grey on
+  the canvas even with the overlay off. Only the writer and recompute
+  still need the separate TaQL scan index.
+- `static/wf/bands.mjs` lays out consecutive slot ranges, compressing
+  time between scans. It clips a viewport to each visible scan, translates
+  slots to local indices and apportions vertical pixels. Each request to
+  `/waterfall.bin` carries the reference `scan` for antenna names and recipe,
+  plus `band` for the actual MS scan. Each band uses that scan's own gains.
+  The binary format still has a JSON header, float32 values and uint8 flag
+  fractions. The header includes `scan`, `missing_slots` and a `data_stamp`
+  for the MS generation and gain table modification time. `meta=true`
+  still supplies times and frequencies for other callers.
+- The canvas fetches one visible band at a time, starting with the selected
+  scan when visible, painting each as it arrives. An unavailable band is
+  labelled and the rest continue. The first successful band sets one colour
+  range for the panel. The browser remembers this range per baseline, reference
+  scan, recipe and data stamp, even when changing flag sources with that band
+  offscreen. Lock colours retains the limits across baselines until
+  unlocked or the field, spw or quantity changes. Flag overlay repaints locally.
+- Wheel zoom follows the cursor on the chosen axes. Shift-drag or middle-drag
+  pans. Reset view or `0` restores full extent. The viewport survives baseline
+  changes, separately for the overview and individual scans. After 150 ms of
+  rest the widget requests visible blocks at screen resolution. A new batch
+  or panel aborts the old fetch and drops queued reads. An MS read already
+  running in a server thread can still finish.
+- Clicking a band selects its scan and follows the same baseline into the
+  single-scan view. The overview omits `data-flag`, drops pending selections
+  and never attaches the selection tool. All edits stay within a single scan.
 
 ### Selection on the canvas
 
@@ -801,8 +829,10 @@ JSON `/flag` needs: field, spw, scan, p, q, product, gtable, flagversion) and
 
 ### Plane cache
 
-`msdata.cached_plane` keeps the last four formed baseline planes (an `lru_cache`)
-so zooming and panning re-slice memory instead of re-reading the MS. The key is
+`msdata.cached_plane` keeps up to 512 MiB of formed arrays in a
+least-recently-used cache. A larger plane bypasses the cache. The budget covers
+complex values, intrinsic flags, times and frequencies. Transient allocations
+during formation are separate. The key is
 the MS's generation (bumped by `_open` when the storage fingerprint moves for a
 reason other than our own flag write), the gain term's mtime, and the baseline and
 settings (field, spw, scan, antennas, product, column, model, gtable). **FLAG is
@@ -816,7 +846,7 @@ another quantity, or the same baseline reached from another heatmap, hits the
 cache, and so does a flag edit or another flag version. `invalidate(ms)` clears
 it, for data-column rewrites. An entry holds the plane as complex64 and the flags as
 bool, `values` is dropped: about 9 bytes per cell, so 450 x 32768 is ~130 MB and
-four entries ~0.5 GB. Colour limits are cached per quantity and plane in `_LIMITS`
+24 scans of 225 x 1024 occupy about 48 MiB for one baseline. Colour limits are cached per quantity and plane in `_LIMITS`
 (handed out as `Waterfall.limits`), whatever the flag version and beyond the
 entry's eviction, so colours do not move on
 zoom, on a flag edit or on a switch of flag version (what changes on screen

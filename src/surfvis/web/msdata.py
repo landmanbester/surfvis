@@ -29,10 +29,12 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 import xarray
@@ -42,6 +44,9 @@ from surfvis.utils import products
 from surfvis.utils.msv4 import ignore_xarray_ms_warnings
 from surfvis.web import profiling
 from surfvis.web.profiling import span, timed
+
+if TYPE_CHECKING:
+    from xarray_ms.backend.msv2.structure import MSv2Structure, PartitionData
 
 ignore_xarray_ms_warnings()
 
@@ -172,6 +177,10 @@ class Waterfall:
     limits: dict = field(default_factory=dict, compare=False, repr=False)
     # MS correlations (indices into POLARIZATION) whose FLAG flags this product.
     flag_corrs: tuple[int, ...] = field(default=(), compare=False, repr=False)
+    # Missing MS rows are distinct from fully flagged rows, even with no overlay.
+    missing_slots: tuple[int, ...] = ()
+    # Distinguish new data or gains from a flag-only change in the browser.
+    data_stamp: str = ""
 
 
 # xarray-ms's standard data groups. They are constants (``corrected`` and
@@ -200,7 +209,9 @@ def data_group(ms: str, group: str = "base") -> DataGroup:
     return _MSV2_GROUPS[group]
 
 
-@lru_cache(maxsize=8)
+# Lazy metadata only. Keep a typical observation's scans open across
+# passes instead of evicting the next one needed on every request.
+@lru_cache(maxsize=32)
 @timed("open_partition")
 def _open_partition(ms: str, field: int, spw: int, scan: int, generation: int) -> xarray.Dataset:
     """Open one (field, spw, scan) partition. Cached -- opening is not free.
@@ -448,6 +459,58 @@ def ms_times(ds: xarray.Dataset) -> np.ndarray:
     return times
 
 
+def _structure(ds: xarray.Dataset) -> "MSv2Structure":
+    """Reuse the pinned xarray-ms backend's index, with the exact arguments it opened with."""
+    from xarray_ms.backend.msv2.entrypoint_utils import CommonStoreArgs
+
+    return CommonStoreArgs(**ds.encoding["common_store_args"]).structure_factory.instance
+
+
+def _partition(ds: xarray.Dataset) -> "PartitionData":
+    return _structure(ds)[ds.encoding["partition_key"]]
+
+
+def waterfall_layout(ms: str, field: int, spw: int, scan: int, scans: list[int]) -> dict:
+    """Chronological scan bands for the selected DATA_DESC_ID, without opening every dataset."""
+    # An MS override can lack the heatmap scan. Keep that matrix for
+    # antenna names and defaults, and bootstrap the menus from a present scan.
+    for candidate in dict.fromkeys([scan, *scans]):
+        try:
+            ds = _open(ms, field, spw, candidate)
+            break
+        except (KeyError, ValueError) as exc:
+            if candidate == scan:
+                original_error = exc
+    else:
+        raise original_error
+    structure = _structure(ds)
+    wanted = set(scans)
+    bands = {}
+    for key, part in structure.items():
+        cols = dict(key)
+        number = int(cols["SCAN_NUMBER"])
+        if cols["FIELD_ID"] != field or cols["DATA_DESC_ID"] != spw or number not in wanted:
+            continue
+        if number in bands:
+            raise ValueError(f"Multiple MS partitions match scan {number}")
+        if part.time.size:
+            bands[number] = {"scan": number, "times": (part.time - MJD_UNIX_OFFSET).tolist()}
+    if not bands:
+        raise ValueError("No scans in this field and spectral window")
+    return {
+        "menu_scan": candidate,
+        "bands": sorted(bands.values(), key=lambda b: b["times"][0]),
+        "missing": sorted(wanted - bands.keys()),
+        "freqs": ds.frequency.values.tolist(),
+    }
+
+
+def has_baseline(ms: str, field: int, spw: int, scan: int, name1: str, name2: str) -> bool:
+    """An MS without autos still has padded auto slots in the xarray grid."""
+    ds = _open(ms, field, spw, scan)
+    return bool((_partition(ds).row_map[:, baseline_index(ds, name1, name2)] >= 0).any())
+
+
 @dataclass(frozen=True)
 class ScanRows:
     """Every main-table row of one (field, spw, scan): its antennas, row number and TIME."""
@@ -649,7 +712,7 @@ _WARM_WANTED: tuple | None = None
 
 
 def warm(ms: str, field: int, spw: int, scan: int):
-    """Open a scan and read its rows in the background, ready for its first waterfall.
+    """Open a scan and its xarray-ms index in the background, ready for its first waterfall.
 
     Returns:
         The :class:`concurrent.futures.Future` of the warm-up (tests wait on it).
@@ -670,12 +733,9 @@ def _warm(key: tuple) -> bool:
     try:
         start = time.perf_counter()
         _open(*key)
-        opened = time.perf_counter()
-        scan_rows(*key)
         if profiling.enabled():
             print(
-                f"[profile] warmed field {field} spw {spw} scan {scan}: open {opened - start:.3f} s, "
-                f"rows {time.perf_counter() - opened:.3f} s",
+                f"[profile] warmed field {field} spw {spw} scan {scan}: open {time.perf_counter() - start:.3f} s",
                 file=sys.stderr,
                 flush=True,
             )
@@ -688,12 +748,9 @@ def _warm(key: tuple) -> bool:
 @timed("read flags")
 def _baseline_flags(
     ms: str,
-    field: int,
-    spw: int,
-    scan: int,
+    ds: xarray.Dataset,
     name1: str,
     name2: str,
-    grid: np.ndarray,
     corr_idx: list[int],
     labels: list[str],
     version: str = "",
@@ -715,9 +772,16 @@ def _baseline_flags(
     if version and version not in flag_versions(ms):
         raise KeyError(f"No flag version {version!r} for {ms}. Have: {flag_versions(ms)}")
 
-    rows, times, flipped = baseline_rows(ms, field, spw, scan, name1, name2)
+    # One row per slot in display order. The backend has built this index
+    # for every scan already. Querying the MS again per scan costs minutes.
+    part = _partition(ds)
+    k = baseline_index(ds, name1, name2)
+    column = part.row_map[:, k]
+    present = column >= 0
+    rows = column[present]  # writable copy, as arcae requires
     if not rows.size:
-        raise KeyError(f"No rows for {name1}-{name2} in scan {scan}")
+        raise KeyError(f"No rows for {name1}-{name2}")
+    flipped = None if part.flipped is None else part.flipped[present, k]
 
     path = f"{ms.rstrip('/')}.flagversions/flags.{version}" if version else ms
     table = arcae.table(path)
@@ -727,13 +791,12 @@ def _baseline_flags(
         flag_row = np.asarray(table.getcol("FLAG_ROW", index=(rows,)), dtype=bool)
     finally:
         table.close()
-    if flipped.any():
+    if flipped is not None and flipped.any():
         flags[flipped] = flags[flipped][..., reversed_correlations(labels)]
     flags = flags[..., corr_idx] | flag_row[:, None, None]
 
-    out = np.ones((grid.size, flags.shape[1], len(corr_idx)), dtype=bool)
-    idx, hit = slot_index(grid, times)
-    out[idx[hit]] = flags[hit]
+    out = np.ones((column.size, flags.shape[1], len(corr_idx)), dtype=bool)
+    out[present] = flags
     return out
 
 
@@ -892,6 +955,9 @@ def _formed(
     # xarray-ms's order, and gains, cross-hand labels and the title follow it.
     k = baseline_index(ds, name1, name2)
     name1, name2 = view_order(ds, name1, name2)
+    missing = _partition(ds).row_map[:, k] < 0
+    if missing.all():
+        raise KeyError(f"No rows for {name1}-{name2} in scan {scan}")
 
     labels_ = [str(p) for p in ds.polarization.values]
     gains = None
@@ -952,6 +1018,7 @@ def _formed(
         plane=plane[..., 0],
         freqs=np.asarray(ds.frequency.values, dtype=float),
         flag_corrs=tuple(corr_idx),
+        missing_slots=tuple(np.flatnonzero(missing).tolist()),
     )
 
 
@@ -979,9 +1046,7 @@ def _with_flags(ms: str, field: int, spw: int, scan: int, wf: Waterfall, flagver
         return wf
     ds = _open(ms, field, spw, scan)
     labels_ = [str(p) for p in ds.polarization.values]
-    flags = _baseline_flags(
-        ms, field, spw, scan, wf.antenna1, wf.antenna2, ms_times(ds), list(wf.flag_corrs), labels_, flagversion
-    )
+    flags = _baseline_flags(ms, ds, wf.antenna1, wf.antenna2, list(wf.flag_corrs), labels_, flagversion)
     return replace(wf, flags=wf.flags | flags.any(axis=-1))
 
 
@@ -1019,9 +1084,11 @@ def cached_plane(
     key = (ms, field, spw, scan, name1, name2, product, column, model, gtable)
     stamp = (_GENERATIONS.get(ms, 0), _gtable_stamp(gtable))
     with _PLANES.hold(key, "cached_plane"):
-        entry = _cached_plane(ms, field, spw, scan, name1, name2, product, column, model, gtable, *stamp)
+        entry = _cached_plane.get(key, stamp)
     limits = _LIMITS.setdefault(key + stamp, {})
-    return replace(_with_flags(ms, field, spw, scan, entry, flagversion), limits=limits)
+    return replace(
+        _with_flags(ms, field, spw, scan, entry, flagversion), limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}"
+    )
 
 
 _PLANES = _Coalescer()
@@ -1034,12 +1101,42 @@ _PLANES = _Coalescer()
 _LIMITS: dict[tuple, dict] = {}
 
 
-@lru_cache(maxsize=4)
-@timed("cached_plane: miss")
-def _cached_plane(ms, field, spw, scan, name1, name2, product, column, model, gtable, generation, gstamp) -> Waterfall:
-    # generation and gstamp only key the cache.
-    wf = _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable)
-    return replace(wf, plane=wf.plane.astype(np.complex64))
+class _PlaneCache:
+    """Byte-bounded LRU of formed planes. Callers coalesce misses per key."""
+
+    def __init__(self, budget: int) -> None:
+        self.budget = budget
+        self._entries: OrderedDict[tuple, tuple[Waterfall, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+    def get(self, key: tuple, stamp: tuple) -> Waterfall:
+        full_key = key + stamp
+        with self._lock:
+            if full_key in self._entries:
+                self._entries.move_to_end(full_key)
+                return self._entries[full_key][0]
+
+        with span("cached_plane: miss"):
+            wf = _formed(*key)
+            wf = replace(wf, plane=wf.plane.astype(np.complex64, copy=False))
+        size = sum(a.nbytes for a in (wf.plane, wf.flags, wf.times, wf.freqs))
+        if size <= self.budget:
+            with self._lock:
+                while self._bytes + size > self.budget:
+                    _, (_, old_size) = self._entries.popitem(last=False)
+                    self._bytes -= old_size
+                self._entries[full_key] = wf, size
+                self._bytes += size
+        return wf
+
+
+_cached_plane = _PlaneCache(512 * 1024**2)
 
 
 def _gtable_stamp(gtable: str) -> int | None:

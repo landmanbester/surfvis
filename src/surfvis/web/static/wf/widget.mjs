@@ -1,124 +1,182 @@
-// The waterfall drawn in the browser. Fetches blocks from /waterfall.bin,
-// paints them on a canvas, zooms (wheel) and pans (shift- or middle-drag),
-// and reports what is under the cursor. Plain left-drag, click and
-// double-click are left to flagtool.mjs, which draws selections through
-// toData/toScreen/addLayer when serve runs with --allow-flagging.
-
+// One canvas and one global slot axis, with a separate reduced block for
+// every visible scan. Flagging is mounted only for a single scan.
 import { decode } from "./format.mjs";
 import { LUTS } from "./luts.mjs";
 import { paint } from "./colormap.mjs";
-import { View, Latest, niceTicks, wheelFactor } from "./view.mjs";
+import { View, niceTicks, wheelFactor } from "./view.mjs";
+import { layoutBands, visibleBands, bandAt, sample, overviewScale } from "./bands.mjs";
 
-// CSS pixels around the image: time labels, channel labels, colourbar.
 const MARGIN = { left: 76, right: 78, top: 8, bottom: 40 };
-const ASPECT = 0.48; // canvas height / width, as the PNG's 9.5 x 4.6
 const REFINE_MS = 150;
 const FONT = "12px ui-sans-serif, system-ui, sans-serif";
+
+// A panel is replaced on every baseline click. Remember only numbers,
+// never the previous panel's buffers, elements or FLAG.
+const windows = new Map();
+const overviewScales = new Map();
+let locked = null;
+let axes = "both";
+let overlay = true;
 
 function utc(seconds) {
   return new Date(seconds * 1000).toISOString().slice(11, 19);
 }
 
 export async function mount(root) {
+  if (!root.isConnected || root.waterfall) return;
   const canvas = root.querySelector(".wf-canvas");
   const plot = canvas.parentElement;
   const readout = root.querySelector(".wf-readout");
   const help = readout.textContent;
   const ctx = canvas.getContext("2d");
-  const latest = new Latest();
   const layers = [];
-  let view = null;
-  let meta = null; // overview header: times, freqs
-  let block = null; // {header, values, flags}
-  let image = null; // offscreen canvas of block
+  const progress = root.querySelector(".wf-progress");
+  const errors = root.querySelector(".wf-errors");
+  const overview = Boolean(progress);
+  const flags = root.querySelector(".wf-flags");
+  const lock = root.querySelector(".wf-lock");
+  const axis = root.querySelector(".wf-axis");
+  const query = new URL(root.dataset.src, location.href).searchParams;
+  const reference = Number(query.get("scan"));
+  const meta = JSON.parse(root.querySelector(".wf-layout").textContent);
+  const bands = layoutBands(meta.bands);
+  const view = new View(bands.at(-1).end, meta.freqs.length);
+  const field = [query.get("field"), query.get("spw")].join("/");
+  const key = [field, overview ? "all" : reference, view.ntime, view.nchan].join("/");
+  if (windows.has(key)) view.win = { ...windows.get(key) };
+  const scaleKey = field + "/" + query.get("quantity");
+  if (locked?.key !== scaleKey) locked = null;
+  lock.checked = Boolean(locked);
+  flags.checked = overlay;
+  axis.value = axes;
+  let automatic = null;
+  const limits = () => locked ?? automatic;
   let refineTimer = null;
   let drag = null;
-  let controller = null; // aborts the in-flight fetch
-  let blockReq = null; // the request the current block was fetched with
-  let refineSeq = 0;
-  // Everything registered outside the panel goes when the panel does, so a
-  // replaced panel (and its blocks and canvases) can be collected at once.
+  let controller = null;
+  let lastRequest = null;
+  let ready = false;
   const life = new AbortController();
-
   const rect = () => ({
-    x: MARGIN.left,
-    y: MARGIN.top,
-    w: canvas.clientWidth - MARGIN.left - MARGIN.right,
-    h: canvas.clientHeight - MARGIN.top - MARGIN.bottom,
+    x: MARGIN.left, y: MARGIN.top,
+    w: Math.max(1, canvas.clientWidth - MARGIN.left - MARGIN.right),
+    h: Math.max(1, canvas.clientHeight - MARGIN.top - MARGIN.bottom),
   });
-  const showFlags = () => root.querySelector(".wf-flags").checked;
 
   function resize() {
     const dpr = window.devicePixelRatio || 1;
     const w = plot.clientWidth;
-    const h = Math.round(w * ASPECT);
-    canvas.style.height = `${h}px`;
+    const top = plot.getBoundingClientRect().top + window.scrollY;
+    const h = document.body.classList.contains("expanded")
+      ? Math.max(300, window.innerHeight - top - 72)
+      : Math.max(260, Math.round(w * 0.48));
+    canvas.style.height = h + "px";
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  async function fetchBlock(params) {
-    const id = latest.next();
-    if (controller) controller.abort();
-    controller = new AbortController();
-    const res = await fetch(`${root.dataset.src}&${new URLSearchParams(params)}`, { signal: controller.signal });
+  async function fetchBlock(band, params, signal) {
+    const args = new URLSearchParams(params);
+    if (overview) args.set("band", band.scan);
+    const res = await fetch(root.dataset.src + "&" + args, { signal });
     if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
+      let detail = "HTTP " + res.status;
       try {
         detail = (await res.json()).detail ?? detail;
       } catch (_) {}
       throw new Error(detail);
     }
-    const decoded = decode(await res.arrayBuffer());
-    if (!latest.accept(id)) return null;
-    decoded.params = params;
-    return decoded;
+    const block = decode(await res.arrayBuffer());
+    const h = block.header;
+    if (h.scan !== band.scan || h.ntime !== band.times.length || h.nchan !== view.nchan) {
+      throw new Error("Scan grid changed. Reload the page.");
+    }
+    return block;
   }
 
-  function setBlock(decoded) {
-    block = decoded;
-    const { header, values, flags } = decoded;
+  function repaint(band) {
+    if (!band.block) return;
+    const { header: h, values, flags } = band.block;
+    const { vmin, vmax } = limits();
     const off = document.createElement("canvas");
-    off.width = header.nc;
-    off.height = header.nt;
+    off.width = h.nc;
+    off.height = h.nt;
     const octx = off.getContext("2d");
-    const img = octx.createImageData(header.nc, header.nt);
-    paint(values, flags, LUTS[header.colormap], header.vmin, header.vmax, img.data, {
-      nt: header.nt,
-      nc: header.nc,
-      showFlags: showFlags(),
+    const img = octx.createImageData(h.nc, h.nt);
+    paint(values, flags, LUTS[h.colormap], vmin, vmax, img.data, {
+      nt: h.nt, nc: h.nc, showFlags: overlay,
     });
     octx.putImageData(img, 0, 0);
-    image = off;
+    band.image = off;
+  }
+
+  function drawBand(band, r) {
+    const bottom = Math.min(r.y + r.h, view.toScreen(band.start - 0.5, 0, r).y);
+    const top = Math.max(r.y, view.toScreen(band.end - 0.5, 0, r).y);
+    if (top >= bottom) return;
+    ctx.fillStyle = band.error ? "#dadce1" : "#f1f3f8";
+    ctx.fillRect(r.x, top, r.w, bottom - top);
+    if (!band.image) {
+      if (bottom - top >= 13 && overview) {
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#555969";
+        ctx.font = FONT;
+        ctx.fillText(band.error ? "Unavailable" : "Loading…", r.x + r.w / 2, (top + bottom) / 2);
+      }
+      return;
+    }
+    const h = band.block.header;
+    // Clip the padded last bin to its true extent, including at seams.
+    const a = view.toScreen(band.start + h.t0 - 0.5, h.c0 - 0.5, r);
+    const b = view.toScreen(band.start + h.t0 + h.nt * h.tstep - 0.5, h.c0 + h.nc * h.cstep - 0.5, r);
+    const end = view.toScreen(band.start + h.t1 - 0.5, h.c1 - 0.5, r);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(a.x, end.y, end.x - a.x, a.y - end.y);
+    ctx.clip();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(band.image, a.x, b.y, b.x - a.x, a.y - b.y);
+    ctx.fillStyle = "#bfc3cb";
+    for (const slot of h.missing_slots) {
+      const y = view.toScreen(band.start + slot + 0.5, 0, r).y;
+      ctx.fillRect(r.x, y, r.w, r.h / (view.win.t1 - view.win.t0));
+    }
+    ctx.restore();
   }
 
   function draw() {
     const r = rect();
     ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
-    if (!view || !block) return;
-    const h = block.header;
-    const e = view.extent;
-    const lo = view.toScreen(e.t0, e.c0, r);
-    const hi = view.toScreen(e.t1, e.c1, r);
-
-    // The image spans whole bins from (t0, c0); a ragged last bin is drawn
-    // full-width and clipped at the plane's edge.
-    const a = view.toScreen(h.t0 - 0.5, h.c0 - 0.5, r);
-    const b = view.toScreen(h.t0 + h.nt * h.tstep - 0.5, h.c0 + h.nc * h.cstep - 0.5, r);
     ctx.save();
     ctx.beginPath();
-    const x0 = Math.max(r.x, lo.x);
-    const y0 = Math.max(r.y, hi.y);
-    ctx.rect(x0, y0, Math.min(r.x + r.w, hi.x) - x0, Math.min(r.y + r.h, lo.y) - y0);
+    ctx.rect(r.x, r.y, r.w, r.h);
     ctx.clip();
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(image, a.x, b.y, b.x - a.x, a.y - b.y);
+    for (const band of bands) drawBand(band, r);
     for (const layer of layers) layer(ctx, api);
     ctx.restore();
-
     drawAxes(r);
-    drawColourbar(r, h);
+    if (automatic) drawColourbar(r, { ...automatic, ...limits() });
+  }
+
+  function drawScans(r) {
+    let last = Infinity;
+    for (const band of bands) {
+      const bottom = view.toScreen(band.start - 0.5, 0, r).y;
+      const top = view.toScreen(band.end - 0.5, 0, r).y;
+      if (bottom <= r.y || top >= r.y + r.h) continue;
+      if (bottom < r.y + r.h && bottom - top >= 3) {
+        ctx.fillStyle = "rgba(255,255,255,.65)";
+        ctx.fillRect(r.x, bottom, r.w, 1);
+      }
+      const y = (Math.min(bottom, r.y + r.h) + Math.max(top, r.y)) / 2;
+      if (last - y >= 14) {
+        ctx.fillStyle = "#222";
+        ctx.fillText((band.scan === reference ? "▶ " : "") + band.scan, r.x - 7, y);
+        last = y;
+      }
+    }
   }
 
   function drawAxes(r) {
@@ -131,7 +189,7 @@ export async function mount(root) {
 
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (const c of niceTicks(Math.max(w.c0, 0), Math.min(w.c1, view.nchan - 1), 8, true)) {
+    for (const c of niceTicks(Math.max(w.c0, 0), Math.min(w.c1, view.nchan - 1), Math.max(2, Math.min(8, Math.floor(r.w / 50))), true)) {
       const { x } = view.toScreen(0, c, r);
       ctx.fillRect(x, r.y + r.h, 1, 4);
       ctx.fillText(String(c), x, r.y + r.h + 6);
@@ -140,16 +198,21 @@ export async function mount(root) {
 
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (const t of niceTicks(Math.max(w.t0, 0), Math.min(w.t1, view.ntime - 1), 6, true)) {
-      const { y } = view.toScreen(t, 0, r);
-      ctx.fillRect(r.x - 4, y, 4, 1);
-      ctx.fillText(meta.times ? utc(meta.times[t]) : String(t), r.x - 6, y);
+    if (overview) {
+      drawScans(r);
+    } else {
+      for (const t of niceTicks(Math.max(w.t0, 0), Math.min(w.t1, view.ntime - 1), 6, true)) {
+        const { y } = view.toScreen(t, 0, r);
+        ctx.fillRect(r.x - 4, y, 4, 1);
+        ctx.fillText(utc(bands[0].times[t]), r.x - 6, y);
+      }
     }
     ctx.save();
+    ctx.fillStyle = "#222";
     ctx.translate(14, r.y + r.h / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = "center";
-    ctx.fillText(meta.times ? `UTC on ${new Date(meta.times[0] * 1000).toISOString().slice(0, 10)}` : "Time slot", 0, 0);
+    ctx.fillText(overview ? "Scan" : `UTC on ${new Date(bands[0].times[0] * 1000).toISOString().slice(0, 10)}`, 0, 0);
     ctx.restore();
   }
 
@@ -177,59 +240,123 @@ export async function mount(root) {
 
   function scheduleRefine() {
     clearTimeout(refineTimer);
-    refineTimer = setTimeout(refine, REFINE_MS);
+    refineTimer = setTimeout(() => refine(), REFINE_MS);
   }
 
-  const sameRequest = (a, b) => a && b && ["t0", "t1", "c0", "c1", "max_t", "max_c"].every((k) => a[k] === b[k]);
+  function showScale() {
+    if (overview) root.querySelector(".wf-scale").textContent = locked ? "Scale locked" : "Scale from scan " + automatic.scan;
+  }
 
-  async function refine() {
-    if (!root.isConnected) {
-      if (controller) controller.abort();
-      return;
-    }
+  function report(jobs, current) {
+    if (!overview) return;
+    const failures = jobs.filter(({ band }) => band.error);
+    const loaded = jobs.filter(({ band, params }) => band.params === JSON.stringify(params)).length;
+    progress.textContent = [
+      loaded + "/" + jobs.length + " visible scans loaded",
+      current && "reading scan " + current.scan,
+    ].filter(Boolean).join(" · ");
+    errors.textContent = [
+      ...meta.missing.map((n) => "Scan " + n + " absent from the MS"),
+      ...failures.map(({ band }) => "Scan " + band.scan + " · " + band.error),
+    ].join(" / ");
+    errors.hidden = !errors.textContent;
+  }
+
+  // One outstanding read per panel. Aborting the batch discards its queue,
+  // even if a native MS read was already running on the server.
+  async function refine(force = false) {
+    if (life.signal.aborted) return;
     const req = view.request(rect(), window.devicePixelRatio || 1);
-    if (sameRequest(req, blockReq)) {
-      // The block on screen already answers this; drop any superseded fetch still in flight.
-      if (controller) controller.abort();
-      plot.classList.remove("refining");
-      return;
-    }
-    plot.classList.add("refining");
-    const seq = ++refineSeq;
-    try {
-      const decoded = await fetchBlock(req);
-      if (decoded) {
-        blockReq = req;
-        setBlock(decoded);
-        draw();
+    const id = JSON.stringify(req);
+    if (!force && lastRequest === id) return;
+    lastRequest = id;
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    const jobs = visibleBands(bands, req, reference);
+    for (const band of bands) {
+      if (band.end <= req.t0 || band.start >= req.t1) {
+        band.block = band.image = band.params = band.error = null;
       }
-    } catch (err) {
-      if (err.name !== "AbortError") readout.textContent = `Could not refine: ${err.message}`;
-    } finally {
-      // An aborted refine must not clear the indicator of the one that replaced it.
-      if (seq === refineSeq) plot.classList.remove("refining");
     }
+    if (ready && !overview) plot.classList.add("refining");
+    for (const { band, params } of jobs) {
+      if (signal.aborted || !root.isConnected) return;
+      const signature = JSON.stringify(params);
+      if (!force && signature === band.params) continue;
+      report(jobs, band);
+      try {
+        const block = await fetchBlock(band, params, signal);
+        if (signal.aborted || !root.isConnected) return;
+        const h = block.header;
+        if (!automatic) {
+          automatic = overview ? overviewScale(overviewScales, query, h) : h;
+          lock.disabled = false;
+          showScale();
+          const title = root.querySelector(".wf-title");
+          title.textContent = overview ? h.title.replace("scan " + h.scan + " ", "all scans ") : h.title;
+          title.title = title.textContent;
+        }
+        band.block = block;
+        band.error = null;
+        band.params = signature;
+        repaint(band);
+      } catch (err) {
+        if (signal.aborted) return;
+        if (!overview) {
+          lastRequest = null;
+          plot.classList.remove("refining", "loading");
+          readout.textContent = err.message;
+          if (force) throw err;
+          if (!ready) {
+            const p = document.createElement("p");
+            p.className = "problems";
+            p.textContent = err.message;
+            plot.replaceWith(p);
+            teardown();
+          }
+          return;
+        }
+        band.block = band.image = band.params = null;
+        band.error = err.message;
+      }
+      draw();
+    }
+    report(jobs);
+    plot.classList.remove("refining", "loading");
+    if (ready || signal.aborted) return;
+    ready = true;
+    if (root.dataset.flag && !overview) {
+      const tool = await import(new URL("./flagtool.mjs" + new URL(import.meta.url).search, import.meta.url));
+      if (!life.signal.aborted && root.isConnected) tool.attach(root, api);
+    }
+    root.dispatchEvent(new CustomEvent("wf:ready", { bubbles: true, detail: api }));
   }
 
   function describe(x, y) {
-    const r = rect();
-    if (x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h) return help;
-    const { t, c } = view.toData(x, y, r);
+    if (!api.inPlot(x, y)) return help;
+    const { t, c } = api.toData(x, y);
     const slot = Math.round(t);
     const chan = Math.round(c);
-    if (slot < 0 || slot >= view.ntime || chan < 0 || chan >= view.nchan) return help;
-    const h = block.header;
-    const k = Math.floor((slot - h.t0) / h.tstep);
-    const j = Math.floor((chan - h.c0) / h.cstep);
+    const band = bandAt(bands, slot);
+    if (!band || chan < 0 || chan >= view.nchan) return help;
+    const local = slot - band.start;
+    const time = new Date(band.times[local] * 1000).toISOString();
     const parts = [
-      meta.times ? `${utc(meta.times[slot])} UTC (slot ${slot})` : `slot ${slot}`,
-      meta.freqs ? `channel ${chan} (${(meta.freqs[chan] / 1e6).toFixed(3)} MHz)` : `channel ${chan}`,
+      "scan " + band.scan,
+      time.slice(0, 10) + " " + utc(band.times[local]) + " UTC (slot " + local + ")",
+      "channel " + chan + " (" + (meta.freqs[chan] / 1e6).toFixed(3) + " MHz)",
     ];
-    if (k >= 0 && k < h.nt && j >= 0 && j < h.nc) {
-      const i = k * h.nc + j;
-      const binned = h.tstep * h.cstep > 1 ? ` over ${h.tstep}×${h.cstep} cells` : "";
-      parts.push(`${h.quantity} ${Number(block.values[i].toPrecision(5))}${binned}`);
-      parts.push(`${Math.round((100 * block.flags[i]) / 255)}% flagged`);
+    if (!band.block) parts.push(band.error || "Loading…");
+    else if (band.block.header.missing_slots.includes(local)) parts.push("No MS row");
+    else {
+      const bin = sample(band.block, local, chan);
+      if (bin) {
+        const { index, rows, cols } = bin;
+        const binned = rows * cols > 1 ? " over " + rows + "×" + cols + " cells" : "";
+        parts.push(band.block.header.quantity + " " + Number(band.block.values[index].toPrecision(5)) + binned);
+        parts.push(Math.round((100 * band.block.flags[index]) / 255) + "% flagged");
+      }
     }
     return parts.join(" · ");
   }
@@ -250,25 +377,11 @@ export async function mount(root) {
     },
     // The visible window, in data coordinates, for clipping overlays.
     get window() {
-      return view ? { ...view.win } : null;
+      return { ...view.win };
     },
     // Re-fetch what is on screen (after a flag edit), keeping the view.
-    async reload() {
-      if (!view) return;
-      const req = view.request(rect(), window.devicePixelRatio || 1);
-      plot.classList.add("refining");
-      const seq = ++refineSeq;
-      try {
-        const decoded = await fetchBlock(req);
-        if (decoded) {
-          blockReq = req;
-          setBlock(decoded);
-          draw();
-        }
-      } finally {
-        if (seq === refineSeq) plot.classList.remove("refining");
-      }
-    },
+    reload: () => refine(true),
+    dispose: teardown,
     life: life.signal,
     get view() {
       return view;
@@ -279,23 +392,21 @@ export async function mount(root) {
   canvas.addEventListener(
     "wheel",
     (e) => {
-      if (!view) return;
       e.preventDefault();
       const { t, c } = view.toData(e.offsetX, e.offsetY, rect());
-      view.zoomAt(wheelFactor(e.deltaY, e.deltaMode), t, c);
+      view.zoomAt(wheelFactor(e.deltaY, e.deltaMode), t, c, axes);
       draw();
       scheduleRefine();
     },
     { passive: false },
   );
   canvas.addEventListener("pointerdown", (e) => {
-    if (!view || !((e.button === 0 && e.shiftKey) || e.button === 1)) return;
+    if (!((e.button === 0 && e.shiftKey) || e.button === 1)) return;
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
     drag = { x: e.offsetX, y: e.offsetY };
   });
   canvas.addEventListener("pointermove", (e) => {
-    if (!view) return;
     if (drag) {
       const r = rect();
       const a = view.toData(drag.x, drag.y, r);
@@ -322,69 +433,70 @@ export async function mount(root) {
     draw();
     scheduleRefine();
   });
-  root.querySelector(".wf-flags").addEventListener("change", (e) => {
-    e.currentTarget.blur();
-    if (block) setBlock(block);
+  axis.addEventListener("change", () => {
+    axes = axis.value;
+    axis.blur();
+  });
+  flags.addEventListener("change", () => {
+    flags.blur();
+    overlay = flags.checked;
+    bands.forEach(repaint);
     draw();
   });
+  lock.addEventListener("change", () => {
+    lock.blur();
+    locked = lock.checked ? { key: scaleKey, vmin: automatic.vmin, vmax: automatic.vmax } : null;
+    showScale();
+    bands.forEach(repaint);
+    draw();
+  });
+  if (overview) {
+    canvas.addEventListener("click", (e) => {
+      if (e.shiftKey || e.button !== 0 || !api.inPlot(e.offsetX, e.offsetY)) return;
+      const band = bandAt(bands, Math.round(api.toData(e.offsetX, e.offsetY).t));
+      if (band && !band.error) root.dispatchEvent(new CustomEvent("wf:open-scan", { bubbles: true, detail: band.scan }));
+    });
+  }
   const onKey = (e) => {
     if (!root.isConnected) return teardown();
-    if (e.key === "0" && view && !e.target.closest("input, select, textarea")) {
+    if (e.key === "0" && !e.target.closest("input, select, textarea")) {
       view.reset();
       draw();
       scheduleRefine();
     }
   };
   document.addEventListener("keydown", onKey, { signal: life.signal });
-  const observer = new ResizeObserver(() => {
+  function onResize() {
     if (!root.isConnected) return teardown();
     resize();
     draw();
-    if (view) scheduleRefine();
-  });
+    scheduleRefine();
+  }
+  const observer = new ResizeObserver(onResize);
+  window.addEventListener("resize", onResize, { signal: life.signal });
+  document.addEventListener("wf:resize", onResize, { signal: life.signal });
+
   function teardown() {
+    if (life.signal.aborted) return;
+    windows.set(key, { ...view.win });
     life.abort();
     observer.disconnect();
     clearTimeout(refineTimer);
-    if (controller) controller.abort();
+    controller?.abort();
   }
-  // htmx replaces the panel's container; let go before it does.
   document.body.addEventListener(
     "htmx:beforeSwap",
     (e) => {
-      if (e.detail.target?.contains(root)) teardown();
+      if (e.detail.target?.contains(root) && e.detail.shouldSwap) teardown();
     },
     { signal: life.signal },
   );
 
-  // First load: the whole plane at screen resolution, with the slot times and frequencies.
-  resize();
-  try {
-    const dpr = window.devicePixelRatio || 1;
-    const r = rect();
-    const decoded = await fetchBlock({ meta: "true", max_t: Math.round(r.h * dpr), max_c: Math.round(r.w * dpr) });
-    if (!decoded || !root.isConnected) return api;
-    meta = decoded.header;
-    view = new View(meta.ntime, meta.nchan);
-    blockReq = view.request(r, dpr); // the first fetch was this request, for the whole plane
-    root.querySelector(".wf-title").textContent = meta.title;
-    setBlock(decoded);
-    plot.classList.remove("loading");
-    draw();
-    observer.observe(plot);
-  } catch (err) {
-    if (err.name === "AbortError" || !root.isConnected) return api;
-    const p = document.createElement("p");
-    p.className = "problems";
-    p.textContent = err.message;
-    plot.replaceWith(p);
-    return api;
-  }
   root.waterfall = api;
-  if (root.dataset.flag) {
-    const tool = await import(new URL(`./flagtool.mjs${new URL(import.meta.url).search}`, import.meta.url));
-    if (root.isConnected) tool.attach(root, api);
-  }
-  root.dispatchEvent(new CustomEvent("wf:ready", { bubbles: true, detail: api }));
+  resize();
+  if (overview) plot.classList.remove("loading");
+  draw();
+  observer.observe(plot);
+  await refine();
   return api;
 }

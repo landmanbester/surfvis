@@ -33,9 +33,74 @@ function markSelected() {
   cellFor(selected)?.classList.add("selected");
 }
 
-// Dim whatever a request is about to replace, so a click visibly did something.
-document.body.addEventListener("htmx:beforeRequest", (e) => e.detail.target.classList.add("loading"));
-document.body.addEventListener("htmx:afterRequest", (e) => e.detail.target.classList.remove("loading"));
+// The picker and keyboard both use the grid's normal click path, including
+// the auto-correlation check and settings carried between baselines.
+const picker = document.getElementById("baseline");
+const [first, second] = picker.querySelectorAll("select");
+const pickerStatus = picker.querySelector(".baseline-status");
+
+function syncPicker() {
+  const data = gridData();
+  if (!data) return;
+  picker.hidden = false;
+  for (const [i, select] of [first, second].entries()) {
+    select.replaceChildren(...data.names.map((name) => new Option(name, name)));
+    select.value = data.names.includes(selected?.[i]) ? selected[i] : data.names[i] ?? data.names[0];
+  }
+  pickerStatus.textContent = "";
+}
+
+picker.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (navigation) return;
+  const cell = cellFor([first.value, second.value]);
+  if (!cell) {
+    pickerStatus.textContent = "This scan has no data for that pair.";
+    return;
+  }
+  document.activeElement?.blur();
+  cell.click();
+  document.getElementById("waterfall").scrollIntoView({ block: "start" });
+});
+
+function expandWaterfall(expanded) {
+  document.body.classList.toggle("expanded", expanded);
+  const button = document.querySelector(".wf-expand");
+  if (button) button.textContent = expanded ? "Collapse" : "Expand";
+  document.dispatchEvent(new Event("wf:resize"));
+}
+
+document.getElementById("restore-grid").addEventListener("click", () => expandWaterfall(false));
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".wf-expand")) return;
+  expandWaterfall(!document.body.classList.contains("expanded"));
+  window.scrollTo(0, 0);
+});
+
+// A selector changes before /scans and /heatmap have replaced the grid.
+// Retire the previous scan's edit tool and ignore its grid until then.
+let navigation = null;
+const waterfall = document.getElementById("waterfall");
+const heatmap = document.getElementById("heatmap");
+document.body.addEventListener("htmx:beforeRequest", (e) => {
+  const { target, xhr } = e.detail;
+  target.classList.add("loading");
+  if (target !== heatmap && target.id !== "selectors") return;
+  navigation = xhr;
+  heatmap.inert = picker.inert = true;
+  if (!selected) return;
+  htmx.trigger(waterfall, "htmx:abort");
+  waterfall.querySelector(".wf")?.waterfall?.dispose();
+  waterfall.textContent = "Loading scan…";
+});
+document.body.addEventListener("htmx:afterRequest", (e) => {
+  const { target, xhr, failed } = e.detail;
+  target.classList.remove("loading");
+  if (failed && xhr === navigation) {
+    waterfall.textContent = "Could not load this scan. Choose another scan or reload the page.";
+    expandWaterfall(false);
+  }
+});
 
 // A cell click carries the waterfall controls the user moved off the
 // heatmap's defaults, so a choice survives a change of baseline (carry.mjs).
@@ -43,6 +108,7 @@ const carry = new Carry();
 document.body.addEventListener("htmx:afterSettle", (e) => {
   if (e.detail.target.id !== "waterfall") return;
   const panel = e.detail.target.querySelector(".panel");
+  expandWaterfall(document.body.classList.contains("expanded"));
   if (!panel) return carry.reset();
   const keep = Object.fromEntries([...panel.querySelectorAll(".keep")].map((el) => [el.name, el.value]));
   carry.settled(keep, Boolean(panel.dataset.auto));
@@ -64,15 +130,21 @@ document.body.addEventListener("click", (e) => {
   const data = gridData();
   const [p, q] = pq(cell);
   selected = [data.names[p], data.names[q]];
+  [first.value, second.value] = selected;
+  pickerStatus.textContent = "";
   markSelected();
 });
 
 document.body.addEventListener("htmx:afterSettle", (e) => {
   if (e.detail.target.id !== "heatmap") return;
+  if (navigation && navigation !== e.detail.xhr) return;
+  navigation = null;
+  heatmap.inert = picker.inert = false;
+  syncPicker();
   markSelected();
   // A new field, scan, bin or product: follow the selected baseline into it,
   // rather than leave a waterfall from somewhere else on screen.
-  if (!selected || !document.querySelector("#waterfall .panel")) return;
+  if (!selected) return;
   const cell = cellFor(selected);
   if (cell) {
     cell.click();
@@ -81,8 +153,25 @@ document.body.addEventListener("htmx:afterSettle", (e) => {
     hint.className = "hint";
     const what = selected[0] === selected[1] ? `${selected[0]}'s auto-correlation` : `${selected[0]} \u00d7 ${selected[1]}`;
     hint.textContent = `${what} has no data here. Click a cell to plot another baseline.`;
+    document.querySelector(".wf")?.waterfall?.dispose();
     document.getElementById("waterfall").replaceChildren(hint);
+    expandWaterfall(false);
     carry.reset(); // no panel, so nothing to carry, as before a first click
+  }
+});
+
+// Drill down through the selectors so the heatmap and any future edit
+// agree on the scan. htmx:afterSettle follows the baseline by name.
+document.addEventListener("wf:open-scan", (event) => {
+  if (navigation || waterfall.classList.contains("loading")) return;
+  const selector = document.querySelector('#selectors [name="scan"]');
+  const scan = String(event.detail);
+  if (![...selector.options].some((o) => o.value === scan)) return;
+  delete carry.params.overview;
+  if (scan === String(gridData()?.where.scan)) cellFor(selected)?.click();
+  else {
+    selector.value = scan;
+    selector.dispatchEvent(new Event("change", { bubbles: true }));
   }
 });
 
@@ -276,7 +365,7 @@ document.body.addEventListener("mousemove", (e) => {
 // diagonal, unless the MS has auto-correlations).
 document.addEventListener("keydown", (e) => {
   const steps = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-  if (!(e.key in steps) || e.target.closest("input, select, textarea")) return;
+  if (navigation || !(e.key in steps) || e.target.closest("input, select, textarea")) return;
   // Mid-selection on the waterfall: moving on would drop the half-drawn shape.
   if (document.querySelector('#waterfall .wf[data-drawing="1"]')) return;
   const current = cellFor(selected);
@@ -337,7 +426,7 @@ function pageName() {
     const el = document.querySelector(`#selectors select[name="${name}"]`);
     return el ? el.selectedOptions[0]?.textContent.trim() : "";
   };
-  const parts = ["surfvis", pick("field"), `scan${pick("scan")}`, pick("c")];
+  const parts = ["surfvis", pick("field"), document.querySelector(".wf-overview") ? "all-scans" : `scan${pick("scan")}`, pick("c")];
   if (selected && document.querySelector("#waterfall .panel")) {
     parts.push(selected[0] === selected[1] ? `${selected[0]}-auto` : `${selected[0]}-${selected[1]}`);
   }

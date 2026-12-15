@@ -121,7 +121,7 @@ def create_app(
             the browser is read-only unless asked otherwise.
         profile: Directory to write request timings and cProfile dumps of
             slow requests to (see :mod:`surfvis.web.profiling`). Off if None.
-        warm: Open a scan and read its rows in the background while its
+        warm: Open a scan and build its xarray-ms index in the background while its
             heatmap is on screen, so the first waterfall does not wait for
             that (on a large MS, the better part of a minute).
 
@@ -309,7 +309,7 @@ def create_app(
     def _has_auto(field: int, spw: int, scan: int, name: str) -> bool:
         """Whether the MS holds ``name``'s auto-correlation in this scan."""
         try:
-            return msdata.baseline_rows(ms_path, field, spw, scan, name, name)[0].size > 0
+            return msdata.has_baseline(ms_path, field, spw, scan, name, name)
         except KeyError:  # an antenna the MS's ANTENNA table does not name
             return False
         except Exception:  # noqa: BLE001 - an unreadable MS; check() reports it as for any baseline
@@ -355,28 +355,30 @@ def create_app(
         gtable: str | None = Query(None),
         flagversion: str = Query(""),
         quantity: str = Query("amp"),
-    ):
-        """Return the controls and <img> wrapper; the browser then fetches the PNG.
-
-        The controls drive the waterfall only. The heatmap is what ``chi2``
-        computed, so the panel says when the two no longer describe the same
-        quantity.
-        """
+        overview: bool = Query(False),
+    ) -> HTMLResponse:
+        """Controls and canvas. An overview keeps the heatmap scan as its reference."""
         matrix = _matrix(field, spw, scan, c)
         name1, name2 = _baseline(matrix, p, q)
         auto = name1 == name2
         settings = _waterfall_settings(matrix, product, column, model, gtable, flagversion, quantity, auto)
         base = {"field": field, "spw": spw, "scan": scan, "c": c, "p": p, "q": q}
         offered = _gain_tables()
-        if auto and matrix.autos is None and not _has_auto(field, spw, scan, name1):
-            # Only a zarr from before chi2 recorded autos offers the diagonal without
-            # them; when it says, the scan query (seconds on a large MS) is not needed.
+        scans = store.scan_numbers(field, spw)
+        overview = overview and len(scans) > 1
+        layout = None
+        if not overview and auto and matrix.autos is None and not _has_auto(field, spw, scan, name1):
+            # Older stores lack the auto-correlation attribute.
             problems = [f"{name1} has no auto-correlation in scan {scan} of this Measurement Set"]
         elif not _allowed(settings["gtable"]):
             problems = [
                 f"gain table {settings['gtable']!r} is not one this server offers; "
                 "pass it to surfvis serve with --gtable, or put it in a *.qc directory next to the MS"
             ]
+        elif overview:
+            # A missing solution, column or baseline in one scan must leave
+            # the others visible. Each block reports its own errors.
+            problems = []
         else:
             problems = msdata.check(
                 ms_path,
@@ -389,6 +391,12 @@ def create_app(
                 gtable=settings["gtable"],
                 flagversion=settings["flagversion"],
             )
+        if not problems:
+            try:
+                layout = msdata.waterfall_layout(ms_path, field, spw, scan, scans if overview else [scan])
+            except (KeyError, ValueError, OSError) as exc:
+                problems = [str(exc)]
+        menu_scan = layout["menu_scan"] if layout else scan
         defaults = _waterfall_settings(matrix, "", "", None, None, "", "amp", auto)
         # Controls the user moved off the heatmap's setting. Clicking another
         # cell sends these along, so a choice survives a change of baseline.
@@ -406,9 +414,9 @@ def create_app(
                 "value": float(matrix.chi2_dof[p, q]),
                 # The column is corrected and has a model subtracted, so only
                 # visibility-like columns make sense; WEIGHT does not.
-                "columns": _columns(ms_path, field, spw, scan, complex_only=True),
-                "models": _columns(ms_path, field, spw, scan, complex_only=True),
-                "products": _products(ms_path, field, spw, scan),
+                "columns": _columns(ms_path, field, spw, menu_scan, complex_only=True),
+                "models": _columns(ms_path, field, spw, menu_scan, complex_only=True),
+                "products": _products(ms_path, field, spw, menu_scan),
                 "flagversions": msdata.flag_versions(ms_path),
                 "no_flags": msdata.NO_FLAGS,
                 "quantities": msdata.QUANTITIES,
@@ -419,7 +427,10 @@ def create_app(
                 "differs": not auto and bool(keep - {"quantity"}),
                 "problems": problems,
                 # What a selection drawn on this panel is posted with (see /flag).
-                "flagging": flagger is not None,
+                "overview": overview,
+                "layout": layout,
+                "scan_count": len(scans),
+                "flagging": flagger is not None and not overview,
                 # The antennas a selection's scope can widen to, as (index, name).
                 "scope_antennas": list(dict.fromkeys((matrix.antenna_names.index(n), n) for n in (name1, name2))),
                 "flag_context": {
@@ -495,6 +506,7 @@ def create_app(
         max_t: int = Query(1024),
         max_c: int = Query(1024),
         meta: bool = Query(False),
+        band: int | None = Query(None),
     ):
         """A window of one baseline's waterfall, reduced to at most max_t x max_c bins, for the canvas."""
         if quantity not in msdata.QUANTITIES:
@@ -505,6 +517,12 @@ def create_app(
         settings.pop("quantity")
         if not _allowed(settings["gtable"]):
             raise HTTPException(status_code=403, detail="That gain table is not one this server offers.")
+        # Resolve the baseline by name and the recipe from the reference
+        # heatmap before choosing a scan. Its antenna positions may differ.
+        if band is not None:
+            if band not in store.scan_numbers(field, spw):
+                raise HTTPException(status_code=404, detail=f"No such scan: {band}")
+            scan = band
         try:
             wf = msdata.cached_plane(
                 ms_path,
@@ -557,6 +575,9 @@ def create_app(
             "c1": c1,
             "tstep": block.tstep,
             "cstep": block.cstep,
+            "scan": scan,
+            "missing_slots": wf.missing_slots,
+            "data_stamp": wf.data_stamp,
             "ntime": ntime,
             "nchan": nchan,
             "vmin": vmin,

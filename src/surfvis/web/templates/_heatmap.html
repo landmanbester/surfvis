@@ -31,7 +31,7 @@
           {% for name in names %}<span>{{ name }}</span>{% endfor %}
         </div>
         <!-- One waterfall request at a time: a new click or arrow key aborts the last. -->
-        <div class="grid" hx-sync="this:replace">
+        <div class="grid" hx-sync="#waterfall:replace">
           {% for p in range(nant) %}{% for q in range(nant) %}{% if p == q and autos %}<i
             class="auto plotted"
             hx-get="/waterfall?{{ query }}&p={{ p }}&q={{ q }}"

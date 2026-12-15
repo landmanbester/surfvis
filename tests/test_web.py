@@ -313,7 +313,7 @@ def test_routes(chi2_zarr):
     assert index.text.count('hx-get="/heatmap"') == 1 and 'hx-trigger="load"' not in index.text
     assert 'data-plot="/histogram.png?' in heatmap.text and 'src="/histogram.png' not in heatmap.text
     # Cells share one sync scope: a new click aborts the last waterfall request.
-    assert '<div class="grid" hx-sync="this:replace">' in heatmap.text
+    assert '<div class="grid" hx-sync="#waterfall:replace">' in heatmap.text
 
 
 @needs_web

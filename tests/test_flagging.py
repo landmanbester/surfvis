@@ -464,6 +464,9 @@ def test_the_panel_offers_flagging_only_when_allowed(chi2_zarr, writable_ms):
     assert "data-flag" not in readonly and "wf-apply" not in readonly and "Cmd-Z" not in readonly
 
     client = TestClient(create_app(chi2_zarr["zarr"], ms=writable_ms, allow_flagging=True))
+    overview = client.get(url + "&overview=true").text
+    assert "wf-overview" in overview and "wf-layout" in overview
+    assert "data-flag" not in overview and "wf-apply" not in overview and "Cmd-Z" not in overview
     panel = client.get(url + "&flagversion=").text
     ctx = json.loads(html.unescape(re.search(r'data-flag="([^"]*)"', panel).group(1)))
     assert ctx == {"field": 0, "spw": 0, "scan": 1, "p": 2, "q": 0, "product": "XX", "gtable": "", "flagversion": ""}
