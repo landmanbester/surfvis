@@ -81,6 +81,7 @@ export async function mount(root) {
   async function fetchBlock(band, params, signal) {
     const args = new URLSearchParams(params);
     if (overview || band.scan !== reference) args.set("band", band.scan);
+    const start = performance.now();
     const res = await fetch(root.dataset.src + "&" + args, { signal });
     if (!res.ok) {
       let detail = "HTTP " + res.status;
@@ -89,7 +90,18 @@ export async function mount(root) {
       } catch (_) {}
       throw new Error(detail);
     }
-    const block = decode(await res.arrayBuffer());
+    const headers = performance.now();
+    const buffer = await res.arrayBuffer();
+    const received = performance.now();
+    const block = decode(buffer);
+    const server = res.headers.get("Server-Timing")?.match(/\btotal;dur=([\d.]+)/);
+    if (server) {
+      const decoded = performance.now();
+      block.timing = {
+        scan: band.scan, bytes: buffer.byteLength, server: Number(server[1]),
+        toHeaders: headers - start, body: received - headers, decode: decoded - received, decoded,
+      };
+    }
     const h = block.header;
     if (h.scan !== band.scan || h.ntime !== band.times.length || h.nchan !== view.nchan) {
       throw new Error("Scan grid changed. Reload the page.");
@@ -276,6 +288,7 @@ export async function mount(root) {
     controller = new AbortController();
     const { signal } = controller;
     const jobs = visibleBands(bands, req, reference);
+    const started = performance.now();
     for (const band of bands) {
       // Invalidate the pixels AND the signature before starting a post-edit
       // read. A pan or reset may cancel that read and return to this window.
@@ -337,6 +350,11 @@ export async function mount(root) {
         band.error = err.message;
       }
       draw();
+      if (band.block?.timing) {
+        const { decoded, ...stats } = band.block.timing;
+        const now = performance.now();
+        console.debug("[surfvis] waterfall (ms)", { ...stats, render: now - decoded, elapsed: now - started });
+      }
     }
     report(jobs);
     plot.classList.remove("refining", "loading");

@@ -24,7 +24,6 @@ def _rect(t0, t1, c0, c1):
 def _zarr_cells(zarr, field, spw, scan):
     from surfvis.web.store import _open_group
 
-    _open_group.cache_clear()
     ds = _open_group(str(zarr), field, spw, scan)
     return ds.chi2.values, ds.counts.values, dict(ds.attrs), [str(p) for p in ds["product"].values]
 
@@ -246,9 +245,7 @@ def test_recompute_refusals(served, chi2_zarr):
     root = zarr_.open_group(str(zarr), mode="r+")
     del root["field0/spw0/scan1"].attrs["wcol"]
     zarr_.consolidate_metadata(str(zarr))
-    from surfvis.web.store import _open_group
-
-    _open_group.cache_clear()
+    client.app.state.store.invalidate()
     assert client.post("/recompute", json=where).status_code == 409
     assert "re-run chi2" in client.get("/heatmap?field=0&spw=0&scan=1&c=XX").text
     check_advice(client, "For scan 1, re-run chi2.")
@@ -260,17 +257,24 @@ def test_recompute_refusals(served, chi2_zarr):
 def test_an_edit_made_while_recomputing_stays_stale(served):
     """The cells are stamped with the recompute's start, before it read FLAG."""
     from surfvis.web import flagging
-    from surfvis.web.store import Chi2Store
+    from surfvis.web.store import Chi2Store, Selection
 
     client, ms, zarr = served["client"], served["ms"], served["zarr"]
     store = Chi2Store(zarr)
     nprod = len(store.products(0, 0, 1))
+    reader = client.app.state.store
+    selections = [Selection(0, 0, scan, "XX") for scan in (1, "all")]
+    before = [reader.matrix(sel) for sel in selections]
     started = time.time()
     body = {"field": 0, "spw": 0, "scan": 1, "p": 0, "q": 2, "product": "XX", "vertices": _rect(1, 2, 2, 4)}
     client.post("/flag", json=body)  # after the recompute began reading
     store.write_cells(0, 0, 1, [(0, 2)], np.ones((nprod, 1)), np.ones((nprod, 1)), started)
     stale = client.get("/stale?field=0&spw=0&scan=1").json()
     assert stale["cells"] == [[0, 2]] and stale["recomputed"] == 1
+    for previous, sel in zip(before, selections, strict=True):
+        updated = reader.matrix(sel)
+        assert updated.chi2_dof[0, 2] != previous.chi2_dof[0, 2]
+        np.testing.assert_array_equal(updated.chi2_dof, store.matrix(sel).chi2_dof)
     entries = [json.loads(line) for line in open(flagging.audit_path(ms))]
     assert entries[-1]["unix"] > started
 
@@ -303,14 +307,12 @@ def test_recomputing_one_scan_of_an_older_zarr_leaves_the_others_stale(served):
     """Without created, each group falls back to its own directory's time, which a recompute elsewhere leaves alone."""
     import zarr as zarr_
 
-    from surfvis.web.store import _open_group
-
     client, zarr = served["client"], served["zarr"]
     root = zarr_.open_group(str(zarr), mode="r+")
     for scan in (1, 2):
         del root[f"field0/spw0/scan{scan}"].attrs["created"]
     zarr_.consolidate_metadata(str(zarr))
-    _open_group.cache_clear()
+    client.app.state.store.invalidate()
     time.sleep(0.05)
     for scan in (1, 2):
         body = {"field": 0, "spw": 0, "scan": scan, "p": 0, "q": 2, "product": "XX", "vertices": _rect(1, 2, 2, 4)}
@@ -368,8 +370,8 @@ def test_drill_down_uses_displayed_scans_antenna_order(served: dict) -> None:
     reordered = group.isel(antenna1=indices, antenna2=indices).load().assign_attrs(antenna_names=names)
     reordered.to_zarr(path, group="field0/spw0/scan2", mode="w", consolidated=False)
     zarr.consolidate_metadata(path)
-    _open_group.cache_clear()
     client = served["client"]
+    client.app.state.store.invalidate()
     url = "/waterfall?field=0&spw=0&scan=all&c=XX&wf_scan=2&q=3"
     panel = client.get(url + "&p=1").text
     ctx = json.loads(html.unescape(re.search(r'data-flag="([^"]*)"', panel).group(1)))
@@ -385,3 +387,49 @@ def test_drill_down_uses_displayed_scans_antenna_order(served: dict) -> None:
         expected = original.values.copy()
         expected[:, 6, 4] = expected[:, 4, 6] = 0
         np.testing.assert_array_equal(actual, expected)
+
+
+@needs_web
+@pytest.mark.parametrize("other_process", [True, False], ids=["external-recompute", "failed-consolidation"])
+def test_cached_matrices_follow_written_totals(
+    served: dict, monkeypatch: pytest.MonkeyPatch, other_process: bool
+) -> None:
+    """An existing timestamp array can advance while old totals are still cached."""
+    import subprocess
+    import sys
+
+    import zarr
+
+    from surfvis.web.store import Chi2Store, Selection
+
+    path = served["zarr"]
+    reader = served["client"].app.state.store
+    writer = Chi2Store(path)
+    counts = np.ones((2, 1))
+    writer.write_cells(0, 0, 1, [(0, 2)], counts, counts, 100.0)
+    single, pooled = [Selection(0, 0, scan, "XX") for scan in (1, "all")]
+    assert reader.matrix(single).chi2_dof[0, 2] == 1
+    before = reader.matrix(pooled).chi2_dof[0, 2]
+    if other_process:
+        script = """
+import sys
+import numpy as np
+from surfvis.web.store import Chi2Store
+counts = np.ones((2, 1))
+Chi2Store(sys.argv[1]).write_cells(0, 0, 1, [(0, 2)], 5 * counts, counts, 500.0)
+"""
+        subprocess.run([sys.executable, "-c", script, str(path)], check=True, timeout=60)
+    else:
+
+        def fail(path: str) -> None:
+            raise OSError("failed consolidation")
+
+        monkeypatch.setattr(zarr, "consolidate_metadata", fail)
+        with pytest.raises(OSError, match="failed consolidation"):
+            writer.write_cells(0, 0, 1, [(0, 2)], 5 * counts, counts, 500.0)
+
+    assert reader.cell_times(0, 0, 1)[0, 2] == 500
+    assert reader.matrix(single).chi2_dof[0, 2] == 5
+    assert reader.attrs(0, 0, 1)["recomputed_cells"] == 2
+    assert reader.matrix(pooled).chi2_dof[0, 2] != before
+    np.testing.assert_array_equal(reader.matrix(pooled).chi2_dof, Chi2Store(path).matrix(pooled).chi2_dof)

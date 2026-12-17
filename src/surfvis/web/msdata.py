@@ -28,7 +28,6 @@ of the partition.
 import os
 import sys
 import threading
-import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -165,6 +164,8 @@ class Waterfall:
     product: str
     # Chunk rectangle in (time slot, channel) coordinates; None if not given.
     rect: tuple[int, int, int, int] | None
+    # One MS row per slot in this baseline, or -1 for a gap.
+    rows: np.ndarray
     # Metres, from ANTENNA::POSITION; None if it could not be read.
     length: float | None = None
     # Unix seconds of each time slot; None if not known.
@@ -177,6 +178,8 @@ class Waterfall:
     limits: dict = field(default_factory=dict, compare=False, repr=False)
     # MS correlations (indices into POLARIZATION) whose FLAG flags this product.
     flag_corrs: tuple[int, ...] = field(default=(), compare=False, repr=False)
+    flipped: np.ndarray | None = None
+    labels: tuple[str, ...] = ()
     # Missing MS rows are distinct from fully flagged rows, even with no overlay.
     missing_slots: tuple[int, ...] = ()
     # Distinguish new data or gains from a flag-only change in the browser.
@@ -319,7 +322,14 @@ def _open(ms: str, field: int, spw: int, scan: int) -> xarray.Dataset:
     waterfalls keep showing the flags the process read first, which looks like
     a plotting bug and is impossible to tell apart from one.
     """
-    with _WRITE_LOCK:
+    generation = _generation(ms)
+    with _OPENING.hold((ms, field, spw, scan), "open_partition"):
+        return _open_partition(ms, field, spw, scan, generation)
+
+
+def _generation(ms: str) -> int:
+    """Check for external rewrites even on a plane cache hit."""
+    with span("MS generation"), _WRITE_LOCK:
         fingerprint = _fingerprint(ms)
         if _FINGERPRINTS.get(ms) != fingerprint:
             # Also taken on the first request for an MS, when nothing is cached yet.
@@ -327,9 +337,7 @@ def _open(ms: str, field: int, spw: int, scan: int) -> xarray.Dataset:
             _release_cached_tables()
             _FINGERPRINTS[ms] = fingerprint
             _GENERATIONS[ms] = _GENERATIONS.get(ms, 0) + 1
-        generation = _GENERATIONS[ms]
-    with _OPENING.hold((ms, field, spw, scan), "open_partition"):
-        return _open_partition(ms, field, spw, scan, generation)
+        return _GENERATIONS[ms]
 
 
 @contextmanager
@@ -459,6 +467,7 @@ def ms_times(ds: xarray.Dataset) -> np.ndarray:
     return times
 
 
+@timed("partition index")
 def _structure(ds: xarray.Dataset) -> "MSv2Structure":
     """Reuse the pinned xarray-ms backend's index, with the exact arguments it opened with."""
     from xarray_ms.backend.msv2.entrypoint_utils import CommonStoreArgs
@@ -470,6 +479,7 @@ def _partition(ds: xarray.Dataset) -> "PartitionData":
     return _structure(ds)[ds.encoding["partition_key"]]
 
 
+@timed("waterfall layout")
 def waterfall_layout(ms: str, field: int, spw: int, scan: int, scans: list[int]) -> dict:
     """Chronological scan bands for the selected DATA_DESC_ID, without opening every dataset."""
     # An MS override can lack the heatmap scan. Keep that matrix for
@@ -740,14 +750,8 @@ def _warm(key: tuple) -> bool:
             return False
     ms, field, spw, scan = key
     try:
-        start = time.perf_counter()
-        _open(*key)
-        if profiling.enabled():
-            print(
-                f"[profile] warmed field {field} spw {spw} scan {scan}: open {time.perf_counter() - start:.3f} s",
-                file=sys.stderr,
-                flush=True,
-            )
+        with profiling.activity("warm", field=field, spw=spw, scan=scan):
+            _open(*key)
         return True
     except Exception as exc:  # noqa: BLE001 - the request that needs it will raise properly
         print(f"surfvis: warming scan {scan} failed: {exc}", file=sys.stderr, flush=True)
@@ -757,11 +761,7 @@ def _warm(key: tuple) -> bool:
 @timed("read flags")
 def _baseline_flags(
     ms: str,
-    ds: xarray.Dataset,
-    name1: str,
-    name2: str,
-    corr_idx: list[int],
-    labels: list[str],
+    wf: Waterfall,
     version: str = "",
 ) -> np.ndarray:
     """One baseline's flags, live or from a saved flag version, on the partition's time grid.
@@ -774,34 +774,34 @@ def _baseline_flags(
     but the MS does not are flagged.
 
     Raises:
-        KeyError: for an unknown flag version or a baseline with no rows.
+        KeyError: for an unknown flag version.
     """
     import arcae
 
     if version and version not in flag_versions(ms):
         raise KeyError(f"No flag version {version!r} for {ms}. Have: {flag_versions(ms)}")
 
-    # One row per slot in display order. The backend has built this index
-    # for every scan already. Querying the MS again per scan costs minutes.
-    part = _partition(ds)
-    k = baseline_index(ds, name1, name2)
-    column = part.row_map[:, k]
+    column = wf.rows
     present = column >= 0
     rows = column[present]  # writable copy, as arcae requires
-    if not rows.size:
-        raise KeyError(f"No rows for {name1}-{name2}")
-    flipped = None if part.flipped is None else part.flipped[present, k]
+    flipped = None if wf.flipped is None else wf.flipped[present]
+    corr_idx = list(wf.flag_corrs)
 
     path = f"{ms.rstrip('/')}.flagversions/flags.{version}" if version else ms
-    table = arcae.table(path)
+    with span("arcae: open flags"):
+        table = arcae.table(path)
     try:
         # arcae returns boolean columns as uint8.
-        flags = np.array(table.getcol("FLAG", index=(rows,)), dtype=bool)
-        flag_row = np.asarray(table.getcol("FLAG_ROW", index=(rows,)), dtype=bool)
+        with span("arcae: FLAG"):
+            flags = np.array(table.getcol("FLAG", index=(rows,)), dtype=bool)
+        with span("arcae: FLAG_ROW"):
+            flag_row = np.asarray(table.getcol("FLAG_ROW", index=(rows,)), dtype=bool)
+        profiling.count("flag_bytes", flags.nbytes + flag_row.nbytes)
     finally:
-        table.close()
+        with span("arcae: close flags"):
+            table.close()
     if flipped is not None and flipped.any():
-        flags[flipped] = flags[flipped][..., reversed_correlations(labels)]
+        flags[flipped] = flags[flipped][..., reversed_correlations(list(wf.labels))]
     flags = flags[..., corr_idx] | flag_row[:, None, None]
 
     out = np.ones((column.size, flags.shape[1], len(corr_idx)), dtype=bool)
@@ -913,9 +913,7 @@ def waterfall(
     """
     if quantity not in QUANTITIES:
         raise ValueError(f"quantity must be one of {QUANTITIES}, got {quantity!r}")
-    wf = _with_flags(
-        ms, field, spw, scan, _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable), flagversion
-    )
+    wf = _with_flags(ms, _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable), flagversion)
     return replace(wf, values=_quantity(wf.plane, quantity), quantity=quantity, rect=rect)
 
 
@@ -964,7 +962,9 @@ def _formed(
     # xarray-ms's order, and gains, cross-hand labels and the title follow it.
     k = baseline_index(ds, name1, name2)
     name1, name2 = view_order(ds, name1, name2)
-    missing = _partition(ds).row_map[:, k] < 0
+    part = _partition(ds)
+    rows = part.row_map[:, k].copy()
+    missing = rows < 0
     if missing.all():
         raise KeyError(f"No rows for {name1}-{name2} in scan {scan}")
 
@@ -981,18 +981,21 @@ def _formed(
 
     sel = {"baseline_id": k, "polarization": corr_idx}
     with span(f"read {resolved}"):
-        vis = ds[resolved].isel(sel).values
+        vis = ds.variables[resolved].isel(sel).values
+        profiling.count("visibility_bytes", vis.nbytes)
     mvis = None
     if model:
         with span(f"read {group.resolve(model)}"):
-            mvis = ds[group.resolve(model)].isel(sel).values
+            mvis = ds.variables[group.resolve(model)].isel(sel).values
+            profiling.count("model_bytes", mvis.nbytes)
     # xarray-ms lays a regular (time, baseline) grid over the MS and fills gaps
     # with NaN. Those slots hold no data, so treat them as flagged rather than
     # letting them punch holes in the colour scale.
-    gaps = ~np.isfinite(vis)
-    vis = np.where(gaps, 0, vis)
-    if mvis is not None:
-        mvis = np.where(np.isfinite(mvis), mvis, 0)
+    with span("mask gaps"):
+        gaps = ~np.isfinite(vis)
+        vis = np.where(gaps, 0, vis)
+        if mvis is not None:
+            mvis = np.where(np.isfinite(mvis), mvis, 0)
 
     tidx = None
     if gains is not None:
@@ -1027,6 +1030,9 @@ def _formed(
         plane=plane[..., 0],
         freqs=np.asarray(ds.frequency.values, dtype=float),
         flag_corrs=tuple(corr_idx),
+        rows=rows,
+        flipped=None if part.flipped is None else part.flipped[:, k].copy(),
+        labels=tuple(labels_),
         missing_slots=tuple(np.flatnonzero(missing).tolist()),
     )
 
@@ -1046,16 +1052,20 @@ def product_correlations(ms: str, field: int, spw: int, scan: int, product: str,
     return [labels_.index(c) for c in products.needed([product], labels_, full_jones=full)]
 
 
-def _with_flags(ms: str, field: int, spw: int, scan: int, wf: Waterfall, flagversion: str = "") -> Waterfall:
+def _with_flags(ms: str, wf: Waterfall, flagversion: str = "") -> Waterfall:
     """``wf`` with FLAG (or a flag version) as it is on disk now added to its flags.
 
     :data:`NO_FLAGS` adds none: only the flags the data implies (gaps, gains) remain.
     """
     if flagversion == NO_FLAGS:
         return wf
-    ds = _open(ms, field, spw, scan)
-    labels_ = [str(p) for p in ds.polarization.values]
-    flags = _baseline_flags(ms, ds, wf.antenna1, wf.antenna2, list(wf.flag_corrs), labels_, flagversion)
+    if flagversion:
+        flags = _baseline_flags(ms, wf, flagversion)
+    else:
+        # An edit can start during plane formation. Read FLAG and FLAG_ROW
+        # together, after any in-progress write or rollback has finished.
+        with span("live flags"), _WRITE_LOCK:
+            flags = _baseline_flags(ms, wf)
     return replace(wf, flags=wf.flags | flags.any(axis=-1))
 
 
@@ -1088,20 +1098,19 @@ def cached_plane(
     edits, switches of flag version and eviction (the canvas route sets them
     from FLAG).
 
-    Keyed on the baseline as xarray-ms presents it, so the two cells of the
+    Keyed by the unordered antenna pair, so the two cells of the
     symmetric heatmap share one entry instead of each reading the MS.
     """
     if cache is None:
         cache = _cached_plane
-    name1, name2 = view_order(_open(ms, field, spw, scan), name1, name2)
+    # Canonicalise only the lookup. _formed follows the MS orientation.
+    name1, name2 = sorted((name1, name2))
     key = (ms, field, spw, scan, name1, name2, product, column, model, gtable)
-    stamp = (_GENERATIONS.get(ms, 0), _gtable_stamp(gtable))
+    stamp = (_generation(ms), _gtable_stamp(gtable))
     with _PLANES.hold(key, "cached_plane"):
         entry = cache.get(key, stamp)
     limits = _LIMITS.setdefault(key + stamp, {})
-    return replace(
-        _with_flags(ms, field, spw, scan, entry, flagversion), limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}"
-    )
+    return replace(_with_flags(ms, entry, flagversion), limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}")
 
 
 _PLANES = _Coalescer()
@@ -1134,20 +1143,26 @@ class PlaneCache:
         full_key = key + stamp
         with self._lock:
             if full_key in self._entries:
+                profiling.count("plane_hits")
                 self._entries.move_to_end(full_key)
                 return self._entries[full_key][0]
 
+        profiling.count("plane_misses")
         with span("cached_plane: miss"):
             wf = _formed(*key)
             wf = replace(wf, plane=wf.plane.astype(np.complex64, copy=False))
-        size = sum(a.nbytes for a in (wf.plane, wf.flags, wf.times, wf.freqs))
+        size = sum(a.nbytes for a in (wf.plane, wf.flags, wf.times, wf.freqs, wf.rows, wf.flipped) if a is not None)
         if size <= self.budget:
             with self._lock:
                 while self._bytes + size > self.budget:
                     _, (_, old_size) = self._entries.popitem(last=False)
+                    profiling.count("plane_evictions")
                     self._bytes -= old_size
                 self._entries[full_key] = wf, size
                 self._bytes += size
+                profiling.count("plane_insert_bytes", size)
+        else:
+            profiling.count("plane_bypasses")
         return wf
 
 

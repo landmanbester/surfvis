@@ -76,6 +76,14 @@ def serve(
             rich_help_panel="Server",
         ),
     ] = 0.5,
+    cprofile: Annotated[
+        bool,
+        typer.Option(
+            "--cprofile/--no-cprofile",
+            help="With --profile, collect Python call profiles. Use --no-cprofile for lower-overhead timings.",
+            rich_help_panel="Server",
+        ),
+    ] = True,
 ):
     """
     Browse surfchi2 output and plot baseline waterfalls on demand.
@@ -111,7 +119,13 @@ def serve(
         from surfvis.web import server
 
         app = create_app(
-            data, ms, gtables=gtable, allow_flagging=allow_flagging, profile=profile, cache_bytes=cache_bytes
+            data,
+            ms,
+            gtables=gtable,
+            allow_flagging=allow_flagging,
+            profile=profile,
+            cache_bytes=cache_bytes,
+            cprofile=cprofile,
         )
         server.run(app, host=host, port=port)  # exits the process
         return
@@ -127,6 +141,7 @@ def serve(
     os.environ[web_app.ENV_GTABLES] = os.pathsep.join(gtable or [])
     os.environ[web_app.ENV_FLAGGING] = "1" if allow_flagging else ""
     os.environ[web_app.ENV_PROFILE] = str(profile) if profile is not None else ""
+    os.environ[web_app.ENV_CPROFILE] = "1" if cprofile else "0"
     os.environ[web_app.ENV_CACHE_BYTES] = str(cache_bytes)
     uvicorn.run(
         "surfvis.web.app:app_from_env",

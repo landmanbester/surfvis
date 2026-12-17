@@ -28,6 +28,7 @@ HERE = Path(__file__).parent
 ENV_DATA, ENV_MS, ENV_GTABLES = "SURFVIS_SERVE_DATA", "SURFVIS_SERVE_MS", "SURFVIS_SERVE_GTABLES"
 ENV_FLAGGING = "SURFVIS_SERVE_ALLOW_FLAGGING"
 ENV_PROFILE = "SURFVIS_SERVE_PROFILE"
+ENV_CPROFILE = "SURFVIS_SERVE_CPROFILE"
 ENV_CACHE_BYTES = "SURFVIS_SERVE_CACHE_BYTES"
 
 
@@ -97,6 +98,7 @@ def app_from_env() -> FastAPI:
         gtables=gtables,
         allow_flagging=bool(os.environ.get(ENV_FLAGGING)),
         profile=os.environ.get(ENV_PROFILE) or None,
+        cprofile=os.environ.get(ENV_CPROFILE, "1") == "1",
         cache_bytes=int(os.environ.get(ENV_CACHE_BYTES, msdata.DEFAULT_CACHE_BYTES)),
     )
 
@@ -109,6 +111,7 @@ def create_app(
     profile: str | Path | None = None,
     warm: bool = True,
     cache_bytes: int = msdata.DEFAULT_CACHE_BYTES,
+    cprofile: bool = True,
 ) -> FastAPI:
     """Build the app around one chi-squared dataset.
 
@@ -124,6 +127,7 @@ def create_app(
             the browser is read-only unless asked otherwise.
         profile: Directory to write request timings and cProfile dumps of
             slow requests to (see :mod:`surfvis.web.profiling`). Off if None.
+        cprofile: Collect Python call profiles when profiling is enabled.
         warm: Open a scan and build its xarray-ms index in the background while its
             heatmap is on screen, so the first waterfall does not wait for
             that (on a large MS, the better part of a minute).
@@ -132,9 +136,17 @@ def create_app(
     Returns:
         A configured :class:`fastapi.FastAPI` instance.
     """
-    profiling.enable(profile)
-    store = Chi2Store(data)
+    profiling.enable(profile, trace_calls=cprofile)
+    with profiling.activity("startup"):
+        store = Chi2Store(data)
+        first = store.scans[0]
+        # Validate the product axis without reading the first scan's totals.
+        if not store.products(*first):
+            raise ValueError(f"{data} has no products in its first scan")
+        ms_path = str(ms) if ms is not None else str(store.attrs(*first)["ms"])
+        recorded = sorted({store.attrs(*key).get("gtable", "") for key in store.scans} - {""})
     app = FastAPI(title="surfvis")
+    app.state.store = store
     app.state.plane_cache = msdata.PlaneCache(cache_bytes)
     app.add_middleware(profiling.ProfileMiddleware)
     app.mount("/static", RevalidatedStaticFiles(directory=HERE / "static"), name="static")
@@ -145,11 +157,6 @@ def create_app(
     templates.env.globals["static_version"] = _static_version(HERE / "static")
     # Jinja renders inside TemplateResponse; the heatmap's thousands of cells make that a real cost.
     templates.TemplateResponse = profiling.timed("render template")(templates.TemplateResponse)
-
-    first = store.scans[0]
-    ms_path = str(ms) if ms is not None else store.matrix(Selection(*first, store.products(*first)[0])).ms
-
-    recorded = sorted({store.attrs(*key).get("gtable", "") for key in store.scans} - {""})
 
     @profiling.timed("gain_tables")
     def _gain_tables() -> dict[str, str]:
@@ -176,6 +183,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"No antenna pair ({p}, {q}); there are {len(names)} antennas")
         return names[p], names[q]
 
+    @profiling.timed("selectors")
     def _selectors(request, field, spw, scan, c="", scale="log"):
         corrs = store.products(field, spw, scan)
         if not corrs:
@@ -307,6 +315,7 @@ def create_app(
         note = f"χ² predates {edits:,} manual edit{'s' if edits != 1 else ''}{scope}. Marked cells are stale."
         return f"{note} {advice}" if advice else note
 
+    @profiling.timed("stale markers")
     def _stale(field: int, spw: int, scan: Scan) -> dict:
         """What the heatmap shows about stale cells and recomputing them."""
         if scan == "all":
@@ -620,6 +629,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         ntime, nchan = wf.plane.shape
+        profiling.count("plane_cells", ntime * nchan)
         t0, t1 = max(t0, 0), min(ntime if t1 is None else t1, ntime)
         c0, c1 = max(c0, 0), min(nchan if c1 is None else c1, nchan)
         if t0 >= t1 or c0 >= c1:
@@ -629,6 +639,7 @@ def create_app(
             block = planes.reduce_block(
                 wf.plane, wf.flags, quantity, t0, t1, c0, c1, min(max(max_t, 1), cap), min(max(max_c, 1), cap)
             )
+        profiling.count("output_bins", block.values.size)
         if quantity not in wf.limits:  # cached with the plane; colours do not move on zoom
             with profiling.span("colour_limits"):
                 # One scale per plane, from FLAG as it is when the plane is first

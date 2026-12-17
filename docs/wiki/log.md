@@ -3,10 +3,14 @@ type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
 timestamp: 2026-12-17
-last_verified_commit: 2a68dd0
+last_verified_commit: 50002e0
 ---
 
 # Wiki changelog
+
+## 2026-12-17 — All-scan loading and profiling (verified at `50002e0`)
+
+- Updated [the web app](web-app.md) for lazy scan metadata, cached baseline row indices, cache invalidation after recomputes, live flag reads during edits and profiling in the server and browser.
 
 ## 2026-12-17 — Scan navigation and recomputation (verified at `2a68dd0`)
 

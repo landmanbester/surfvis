@@ -20,11 +20,12 @@ def _plane(nt, nc, seed=0):
 def test_full_resolution_is_the_quantity_itself():
     z = _plane(5, 7)
     f = np.zeros(z.shape, bool)
+    f[::2, 1::2] = True
     for quantity, expect in (("amp", np.abs(z)), ("real", z.real), ("imag", z.imag), ("phase", np.angle(z))):
         b = planes.reduce_block(z, f, quantity, 0, 5, 0, 7, 100, 100)
         assert (b.tstep, b.cstep) == (1, 1) and b.values.dtype == np.float32
         np.testing.assert_allclose(b.values, expect, rtol=1e-6, atol=1e-6)
-        assert not b.flags.any()
+        np.testing.assert_array_equal(b.flags, f.astype(np.uint8) * 255)
 
 
 def test_amp_is_the_peak_of_the_unflagged_cells():

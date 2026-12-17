@@ -831,7 +831,7 @@ def test_waterfall_bin_reads_the_ms_once_across_heatmaps(chi2_zarr, monkeypatch)
 
 
 @needs_web
-def test_profile_reports_where_a_request_spent_its_time(chi2_zarr, tmp_path, monkeypatch):
+def test_profile_reports_where_a_request_spent_its_time(chi2_zarr, profile_dir, monkeypatch):
     """serve --profile: spans from deep in msdata reach the request's Server-Timing, the log and a cProfile dump."""
     pytest.importorskip("httpx2")
     import pstats
@@ -843,7 +843,7 @@ def test_profile_reports_where_a_request_spent_its_time(chi2_zarr, tmp_path, mon
 
     msdata.invalidate(chi2_zarr["ms"]["path"])
     monkeypatch.setattr(profiling, "SLOW", 0.0)
-    out = tmp_path / "profile"
+    out = profile_dir / "profile"
     try:
         client = TestClient(create_app(chi2_zarr["zarr"], profile=out))
         r = client.get("/waterfall.bin?field=0&spw=0&scan=1&c=XX&p=1&q=5&column=RESIDUAL")
@@ -854,7 +854,9 @@ def test_profile_reports_where_a_request_spent_its_time(chi2_zarr, tmp_path, mon
     for name in ("cached_plane__miss", "open_partition", "read_RESIDUAL", "encode", "total;dur="):
         assert name in timing, timing
 
-    (record,) = [json.loads(line) for line in (out / "spans.jsonl").read_text().splitlines()]
+    startup, record = [json.loads(line) for line in (out / "spans.jsonl").read_text().splitlines()]
+    assert startup["path"] == "startup" and startup["method"] == "TASK"
+    assert record["cprofile"] and record["counters"]["response_bytes"] == len(r.content)
     names = [s["name"] for s in record["spans"]]
     assert record["path"] == "/waterfall.bin" and record["status"] == 200
     assert "cached_plane: miss" in names and "read flags" in names

@@ -185,7 +185,8 @@ Useful flags:
 | `--cache-gib` | `0.5` | Waterfall plane cache limit in GiB per server. Fractional sizes work. Use `0` to disable it. |
 | `--allow-flagging` | off | Let the browser write FLAG (see below). |
 | `--reload` | off | Development only. |
-| `--profile DIR` | off | Time every request: a per-step breakdown is printed, appended to `DIR/spans.jsonl` and sent as a `Server-Timing` header (the browser's network panel shows it). Requests over a second also leave a cProfile dump in `DIR`. `python -m surfvis.web.profiling DIR` totals the steps. |
+| `--profile DIR` | off | Record startup, scan warm-up and request timings in `DIR/spans.jsonl`. The browser receives `Server-Timing` headers. Slow requests can also leave Python call profiles. |
+| `--no-cprofile` | off | Skip Python call tracing during profiling for more representative timings. |
 
 For a large observation on a machine with plenty of RAM, try a 64 GiB cache
 to keep more scans available while zooming or switching baselines.
@@ -205,6 +206,32 @@ right default; to view it from your laptop, forward the port rather than
 binding to `0.0.0.0` on a public interface. **The server has no
 authentication**: on `0.0.0.0`, anyone who can reach the port can browse the
 Measurement Set.
+
+### Measuring all-scan loading
+
+Use a fresh directory for each run. Keep the cache size and baseline fixed
+when comparing runs.
+
+```bash
+surfvis serve --data /data/chi2.zarr --cache-gib 64 --profile /data/tmp/surfvis-run1 --no-cprofile
+```
+
+Select **All scans**, click one baseline and wait for every band to load.
+Select a single scan in the waterfall, then return to all scans. Repeat
+with another baseline. In a second shell, run
+
+```bash
+python -m surfvis.web.profiling /data/tmp/surfvis-run1
+```
+
+Compare `/waterfall.bin (miss)` with `(hit)`. Hits reuse the complex data
+and still read the selected flags. Check `plane_evictions` and
+`plane_bypasses` if a repeat visit misses. The slowest steps by
+`self s` exclude time in nested steps. The browser console's debug
+messages tagged `[surfvis]` show how long each band took to receive,
+decode and draw. Leave out `--no-cprofile` for a second run if a slow
+Python step needs investigation. The logs include query strings, which
+can contain local paths.
 
 ### Running where the data lives
 

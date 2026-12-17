@@ -4,7 +4,7 @@ title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
 timestamp: 2026-12-17
-last_verified_commit: 2a68dd0
+last_verified_commit: 50002e0
 ---
 
 # Chi-squared browser
@@ -53,8 +53,12 @@ chi2.zarr/field{F}/spw{S}/scan{N}
 The upper scan menu controls both the grid and histogram. For `scan=all`,
 `Chi2Store` offers the common products, aligns each scan by antenna name
 and sums χ² and counts separately before division. Zero-count scans add
-no weight. A pair without any valid samples stays blank. The last eight
-combined matrices are cached per store and replaced after `write_cells`.
+no weight. A pair without any valid samples stays blank. Each store keeps
+lazy group metadata for its scans and the last eight matrices, including
+individual scans. Readers check the root metadata file (`.zmetadata` for
+Zarr 2 or `zarr.json` for Zarr 3) to detect a completed recompute by
+another process. A local write also invalidates all readers of that path
+in the process, even if consolidation fails after the arrays change.
 Stale markers are the union of affected baselines by name. The note lists
 the scans to select individually for recomputation.
 
@@ -611,9 +615,35 @@ variable lookup. With a directory:
   `DIR/<time>-<route>.prof` when the request took over `SLOW` (1 s). One
   profiler at a time: an overlapping request just isn't cProfiled.
 
-Spans sit on the cache *misses* (`@timed` below `@lru_cache`), so a hit does
-not appear at all. The expensive ones to watch: `open_partition`,
-the column reads and, for flag edits and recompute, `scan_rows: query`.
+Start with `--profile DIR --no-cprofile` to measure latency without
+tracing Python calls. The JSON log separates dataset setup (`TASK startup`)
+and background partition opens (`TASK warm`) from requests. Each line
+records its query, status, total, nested spans, counters and whether
+cProfile ran. A warm-up can overlap HTTP requests. Summed durations
+measure work across requests and can exceed wall time.
+
+`python -m surfvis.web.profiling DIR` groups routes by median, maximum
+and total duration. A request that missed the plane cache at least once
+is a miss even if a second lookup hit. The span table ranks by `self s`,
+excluding direct children. `total s` includes them. `outside spans` is
+the remainder of each request or task. Repeated spans are combined in
+the response header. The JSON log keeps each call.
+
+- Compare `zarr: open group`, `zarr: scan totals`, `stale markers` and
+  `render template` on the first and repeated heatmap.
+- For a new baseline, compare `open_partition`, `open_partition: wait`,
+  the column reads, masking, product formation, reduction and encoding.
+  On hits, look at the separate arcae table and FLAG/FLAG_ROW timings.
+  The self time of `live flags` includes waiting for the writer lock.
+- Counters include plane hits, misses, evictions and bypasses (over budget
+  or disabled). Byte counts describe the arrays returned and the response
+  body. Physical disk reads can be much larger due to MS tiling.
+- In the browser console, enable debug messages and filter for `[surfvis]`.
+  Each successful band reports milliseconds. `toHeaders` includes
+  `server`. `body` measures the wait for the remaining response,
+  `decode` parses it, and `render` covers canvas commands up to the
+  return from drawing. `elapsed` starts with the current batch of visible
+  bands. Browser measurements stay in the console.
 
 Requests are only printed when they finish, so a watchdog thread reports any
 request running longer than `STUCK` (10 s), every 10 s, with the spans it is
@@ -641,7 +671,7 @@ fingerprint, and `invalidate()` leaves them: rows only move when `table.dat` doe
 partition and builds the xarray-ms index while the heatmap is on screen. Only the
 latest request runs (a queued one that was overtaken is skipped), so flicking
 through scans does not queue reads. `create_app(warm=False)` turns it off.
-With profiling on it prints `[profile] warmed field F spw S scan N: ...`.
+With profiling on, the `TASK warm` query identifies the field, spw and scan.
 
 **Coalescing.** `msdata._Coalescer.hold(key, what)` gives `_open`,
 `scan_rows` and `cached_plane` a per-key lock, so a request that arrives while
@@ -747,8 +777,9 @@ is ambiguous and rejected.
   supplies the layout and menus while the selected matrix still defines
   antenna names and defaults. The 32-entry
   partition cache holds lazy datasets.
-- `_baseline_flags` takes one column of the partition's `row_map`, skips
-  negative entries and uses `flipped` for the cross-hand swap. Boolean
+- A plane keeps a copy of one column of the partition's `row_map` and
+  the corresponding `flipped` entries. This allows `_baseline_flags` to
+  skip negative rows and swap cross-hands after partition eviction. Boolean
   indexing gives arcae writable row IDs. Missing row slots are grey on
   the canvas even with the overlay off. Only the writer and recompute
   still need the separate TaQL scan index.
@@ -864,15 +895,18 @@ Each app shares one `msdata.PlaneCache` across all browser sessions and
 uses it for both display and colour-limit reads. It grows on demand.
 Direct callers of `msdata.cached_plane` without a cache use a separate
 default cache. A plane larger than the budget bypasses the cache. The budget covers
-complex values, intrinsic flags, times and frequencies. Transient allocations
+complex values, intrinsic flags, times, frequencies and baseline row indices
+including any orientation mask. Transient allocations
 during formation are separate. The key is
-the MS's generation (bumped by `_open` when the storage fingerprint moves for a
+the MS's generation (bumped by `_generation` when the storage fingerprint moves for a
 reason other than our own flag write), the gain term's mtime, and the baseline and
 settings (field, spw, scan, antennas, product, column, model, gtable). **FLAG is
 not in the entry.** The entry's flags are only what the data implies (grid gaps,
-gain flags); every call reads FLAG, or the flag version, by row and ORs it in.
+gain flags). The live overlay reads FLAG and FLAG_ROW together under the
+writer lock so an edit or rollback cannot interleave with the read. A
+saved flag version bypasses that lock. Selecting no overlay skips the read.
 That is exact: `products.form` flags a product wherever any correlation it
-reads is flagged, and the plane's values do not depend on flags. The antennas are put in xarray-ms's order first (`view_order`), so
+reads is flagged, and the plane's values do not depend on flags. The key sorts the two antenna names while the data follows xarray-ms's order, so
 the two mirrored cells of the heatmap share an entry: keyed on the clicked
 order, the second cell re-read the MS (5.8 s on com08). It is **not** keyed on quantity or on the heatmap's product, so
 another quantity, or the same baseline reached from another heatmap, hits the
