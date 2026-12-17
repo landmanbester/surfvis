@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bandAt, layoutBands, overviewScale, sample, visibleBands } from "../../src/surfvis/web/static/wf/bands.mjs";
+import { bandAt, layoutBands, overviewScale, readBands, sample, visibleBands } from "../../src/surfvis/web/static/wf/bands.mjs";
 import { View } from "../../src/surfvis/web/static/wf/view.mjs";
 
 const bands = layoutBands([
@@ -59,4 +59,41 @@ test("a flag source change keeps the original scale when zoomed into another sca
   assert.equal(overviewScale(cache, q, { ...zoomed, data_stamp: "1/1" }).vmin, 10);
   q.set("p", "3");
   assert.equal(overviewScale(cache, q, zoomed).vmax, 20);
+});
+
+test("pipelined bands preserve order, limit reads and isolate failures", async () => {
+  const jobs = bands.map(band => ({ band, params: {} }));
+  const abort = new AbortController();
+  const started = [];
+  let resolveFirst;
+  const fetch = async band => {
+    started.push(band.scan);
+    if (band.scan === 7) return new Promise(resolve => { resolveFirst = resolve; });
+    if (band.scan === 2) throw Error("missing");
+    return band.scan;
+  };
+  const reads = readBands(jobs, 2, abort.signal, fetch);
+  const first = reads.next();
+  assert.deepEqual(started, [7, 2]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, [7, 2, 9], "a free worker starts scan 9 even while 7 is pending");
+  resolveFirst(7);
+  assert.equal((await first).value.block, 7);
+  assert.deepEqual(started, [7, 2, 9]);
+  assert.equal((await reads.next()).value.error.message, "missing");
+  assert.equal((await reads.next()).value.block, 9);
+  assert.equal((await reads.next()).done, true);
+});
+
+test("aborted viewport discards in-flight responses and queued bands", async () => {
+  const controller = new AbortController();
+  const started = [];
+  const reads = readBands(bands.map(band => ({ band })), 2, controller.signal, async band => {
+    started.push(band.scan);
+    return band.scan;
+  });
+  const first = reads.next();
+  controller.abort();
+  assert.equal((await first).done, true);
+  assert.deepEqual(started, [7, 2]);
 });

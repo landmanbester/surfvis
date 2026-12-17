@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -278,6 +278,18 @@ class Matrix:
     # Whether the scan has auto-correlations; None for a zarr from before
     # chi2 recorded it.
     autos: bool | None = None
+
+    @cached_property
+    def ranked_pairs(self) -> list[tuple[str, str]]:
+        """Unique cross-correlations in descending heatmap order, independent of MS row order."""
+        i, j = np.triu_indices(len(self.antenna_names), 1)
+        scores = np.fmax(self.chi2_dof[i, j], self.chi2_dof[j, i])
+        names = self.antenna_names
+        return [
+            tuple(sorted((names[i[k]], names[j[k]])))
+            for k in np.argsort(-scores, kind="stable")
+            if np.isfinite(scores[k])
+        ]
 
     @property
     def finite(self) -> np.ndarray:

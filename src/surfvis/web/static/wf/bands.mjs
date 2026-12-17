@@ -55,3 +55,35 @@ export function overviewScale(cache, query, header) {
   if (!cache.has(key)) cache.set(key, { scan, vmin, vmax, colormap });
   return cache.get(key);
 }
+
+// Keep a bounded window of requests in flight. Deliver them in selection
+// order so network timing cannot choose the overview's colour scale.
+// Capture rejections immediately, even if an earlier read is still pending
+// or a zoom aborts the entire window before its promises are consumed.
+export async function* readBands(jobs, limit, signal, fetchBlock) {
+  let next = 0;
+  const results = [];
+  const complete = [];
+  for (let i = 0; i < jobs.length; i++) {
+    results.push(new Promise(resolve => complete.push(resolve)));
+  }
+
+  async function worker() {
+    while (!signal.aborted && next < jobs.length) {
+      const i = next++;
+      const job = jobs[i];
+      try {
+        const block = await fetchBlock(job.band, job.params, signal);
+        complete[i]({ ...job, block });
+      } catch (error) {
+        complete[i]({ ...job, error });
+      }
+    }
+  }
+  for (let i = 0; i < Math.min(limit, jobs.length); i++) void worker();
+  for (let i = 0; i < jobs.length && !signal.aborted; i++) {
+    const result = await results[i];
+    if (signal.aborted) return;
+    yield result;
+  }
+}

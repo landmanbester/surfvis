@@ -76,6 +76,32 @@ def serve(
             rich_help_panel="Server",
         ),
     ] = 0.5,
+    batch_baselines: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            help="Read up to this many baselines per scan together, prioritising high chi-squared pairs. "
+            "Use 1 to read just the requested pair.",
+            rich_help_panel="Server",
+        ),
+    ] = 32,
+    scan_concurrency: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            max=6,
+            help="Maximum simultaneous waterfall scan reads. Use 1 for serial reads.",
+            rich_help_panel="Server",
+        ),
+    ] = 2,
+    preload: Annotated[
+        bool,
+        typer.Option(
+            help="Warm the highest chi-squared baselines across scans for the first field, "
+            "spectral window and product at startup. Uses the waterfall cache.",
+            rich_help_panel="Server",
+        ),
+    ] = False,
     cprofile: Annotated[
         bool,
         typer.Option(
@@ -125,6 +151,9 @@ def serve(
             allow_flagging=allow_flagging,
             profile=profile,
             cache_bytes=cache_bytes,
+            batch_baselines=batch_baselines,
+            scan_concurrency=scan_concurrency,
+            preload=preload,
             cprofile=cprofile,
         )
         server.run(app, host=host, port=port)  # exits the process
@@ -143,6 +172,9 @@ def serve(
     os.environ[web_app.ENV_PROFILE] = str(profile) if profile is not None else ""
     os.environ[web_app.ENV_CPROFILE] = "1" if cprofile else "0"
     os.environ[web_app.ENV_CACHE_BYTES] = str(cache_bytes)
+    os.environ[web_app.ENV_BATCH] = str(batch_baselines)
+    os.environ[web_app.ENV_CONCURRENCY] = str(scan_concurrency)
+    os.environ[web_app.ENV_PRELOAD] = "1" if preload else ""
     uvicorn.run(
         "surfvis.web.app:app_from_env",
         factory=True,

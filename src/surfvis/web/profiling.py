@@ -5,7 +5,7 @@ Off unless ``surfvis serve --profile DIR`` turns it on, and then:
 - every response carries a ``Server-Timing`` header, which the browser's
   network panel draws as a breakdown of that request;
 - one line per request goes to stderr and to ``DIR/spans.jsonl``, listing the
-  spans in the order they finished, indented by nesting;
+  spans in the order they finished. Stderr aggregates repeated spans;
 - unless ``--no-cprofile`` is set, a request slower than :data:`SLOW` seconds also leaves a cProfile dump,
   ``DIR/<time>-<route>.prof``, for whatever the spans did not anticipate
   (read it with ``python -m pstats`` or snakeviz);
@@ -273,7 +273,17 @@ def _report(scope: dict, status: int, total: float, request: _Request) -> None:
     with request.lock:
         spans = list(request.spans)
     lines = [f"[profile] {request.label} -> {status} in {total:.3f} s"]
-    lines += [f"[profile]   {'  ' * depth}{name}: {s:.3f} s" for name, s, depth in spans]
+    # A large batch can contain thousands of repeated product spans.
+    # Keep the detailed timing in JSON without flooding an SSH terminal.
+    elapsed: Counter[tuple[str, int]] = Counter()
+    calls: Counter[tuple[str, int]] = Counter()
+    for name, seconds, depth in spans:
+        elapsed[name, depth] += seconds
+        calls[name, depth] += 1
+    for (name, depth), seconds in elapsed.items():
+        n = calls[name, depth]
+        repeat = f" ({n} calls)" if n > 1 else ""
+        lines.append(f"[profile]   {'  ' * depth}{name}{repeat}: {seconds:.3f} s")
     if request.counters:
         lines.append("[profile]   " + " ".join(f"{k}={v}" for k, v in request.counters.items()))
     print("\n".join(lines), file=sys.stderr, flush=True)

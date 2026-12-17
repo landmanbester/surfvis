@@ -20,7 +20,8 @@ MARKERS = {"needs_ms", "needs_web"}
 # module -> (total test functions, of which need a Measurement Set)
 EXPECTED = {
     "test_autos.py": (4, 4),
-    "test_browser.py": (6, 6),
+    "test_batch.py": (13, 13),
+    "test_browser.py": (7, 7),
     "test_commands.py": (10, 10),
     "test_flagging.py": (24, 24),
     "test_scopes.py": (11, 11),

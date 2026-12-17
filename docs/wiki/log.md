@@ -3,10 +3,14 @@ type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
 timestamp: 2026-12-17
-last_verified_commit: 50002e0
+last_verified_commit: c51f826
 ---
 
 # Wiki changelog
+
+## 2026-12-17 — Waterfall batches (verified at `c51f826`)
+
+Updated [web-app.md](web-app.md) with χ²-ranked prefetching, the shared cache and concurrency limits, optional startup preload, ordered browser requests and profiling counters.
 
 ## 2026-12-17 — All-scan loading and profiling (verified at `50002e0`)
 

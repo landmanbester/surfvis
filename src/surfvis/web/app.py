@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlencode
 
+import anyio
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
@@ -30,6 +31,9 @@ ENV_FLAGGING = "SURFVIS_SERVE_ALLOW_FLAGGING"
 ENV_PROFILE = "SURFVIS_SERVE_PROFILE"
 ENV_CPROFILE = "SURFVIS_SERVE_CPROFILE"
 ENV_CACHE_BYTES = "SURFVIS_SERVE_CACHE_BYTES"
+ENV_BATCH = "SURFVIS_SERVE_BATCH_BASELINES"
+ENV_CONCURRENCY = "SURFVIS_SERVE_SCAN_CONCURRENCY"
+ENV_PRELOAD = "SURFVIS_SERVE_PRELOAD"
 
 
 class FlagRequest(BaseModel):
@@ -100,6 +104,9 @@ def app_from_env() -> FastAPI:
         profile=os.environ.get(ENV_PROFILE) or None,
         cprofile=os.environ.get(ENV_CPROFILE, "1") == "1",
         cache_bytes=int(os.environ.get(ENV_CACHE_BYTES, msdata.DEFAULT_CACHE_BYTES)),
+        batch_baselines=int(os.environ.get(ENV_BATCH, 32)),
+        scan_concurrency=int(os.environ.get(ENV_CONCURRENCY, 2)),
+        preload=bool(os.environ.get(ENV_PRELOAD)),
     )
 
 
@@ -112,6 +119,9 @@ def create_app(
     warm: bool = True,
     cache_bytes: int = msdata.DEFAULT_CACHE_BYTES,
     cprofile: bool = True,
+    batch_baselines: int = 32,
+    scan_concurrency: int = 2,
+    preload: bool = False,
 ) -> FastAPI:
     """Build the app around one chi-squared dataset.
 
@@ -131,6 +141,9 @@ def create_app(
         warm: Open a scan and build its xarray-ms index in the background while its
             heatmap is on screen, so the first waterfall does not wait for
             that (on a large MS, the better part of a minute).
+        batch_baselines: Maximum number of baselines to read per cache miss.
+        scan_concurrency: Simultaneous scan reads across all waterfall panels.
+        preload: Fill one batch per scan in the background for the first selection.
         cache_bytes: Maximum bytes of waterfall planes retained by this server. Zero disables retention.
 
     Returns:
@@ -147,7 +160,7 @@ def create_app(
         recorded = sorted({store.attrs(*key).get("gtable", "") for key in store.scans} - {""})
     app = FastAPI(title="surfvis")
     app.state.store = store
-    app.state.plane_cache = msdata.PlaneCache(cache_bytes)
+    app.state.plane_cache = msdata.PlaneCache(cache_bytes, batch_baselines, scan_concurrency)
     app.add_middleware(profiling.ProfileMiddleware)
     app.mount("/static", RevalidatedStaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
@@ -509,6 +522,7 @@ def create_app(
                 # What a selection drawn on this panel is posted with (see /flag).
                 "overview": overview,
                 "layout": layout,
+                "scan_concurrency": scan_concurrency,
                 "scans": scans,
                 "wf_scan": wf_scan,
                 "flagging": flagger is not None and not overview,
@@ -570,6 +584,7 @@ def create_app(
     @app.get("/waterfall.bin")
     @profiling.cprofiled
     def waterfall_bin(
+        request: Request,
         field: int = Query(...),
         spw: int = Query(...),
         scan: Scan = Query(...),
@@ -610,6 +625,13 @@ def create_app(
         elif scan == "all":
             raise HTTPException(status_code=400, detail="A waterfall block needs one scan band")
 
+        def check_active() -> None:
+            # The browser may have aborted while this worker waited for a
+            # batch lock or read slot. Don't start another native MS read.
+            if anyio.from_thread.run(request.is_disconnected):
+                profiling.count("cancelled_reads")
+                raise HTTPException(status_code=499, detail="Waterfall request cancelled")
+
         def read_plane(version: str) -> msdata.Waterfall:
             return msdata.cached_plane(
                 ms_path,
@@ -619,7 +641,10 @@ def create_app(
                 name1,
                 name2,
                 cache=app.state.plane_cache,
+                ranked_pairs=matrix.ranked_pairs if batch_baselines > 1 and cache_bytes and name1 != name2 else None,
+                scan_count=len(store.scan_numbers(field, spw)),
                 flagversion=version,
+                check_active=check_active,
                 **settings,
             )
 
@@ -896,7 +921,58 @@ def create_app(
         while not lock.acquire(timeout=1):  # in steps, so a signal is handled
             pass
 
+    def preload_scans() -> None:
+        """One cancellable pass. Never read FLAG or start a writer."""
+        field, spw, _ = first
+        try:
+            with profiling.activity("preload selection", field=field, spw=spw):
+                product = store.products(field, spw, "all")[0]
+                matrix = store.matrix(Selection(field, spw, "all", product))
+                pairs = matrix.ranked_pairs
+                if not pairs:
+                    return
+                settings = _waterfall_settings(matrix, product, "", None, None, "", "amp")
+                if not _allowed(settings["gtable"]):
+                    return
+                scans = store.scan_numbers(field, spw)
+        except Exception as exc:  # noqa: BLE001 - ordinary requests can still work
+            print(f"surfvis: cannot preload waterfalls: {exc}", file=sys.stderr, flush=True)
+            return
+
+        for scan in scans:
+            if stopping.is_set():
+                return
+            try:
+                with profiling.activity("preload", field=field, spw=spw, scan=scan):
+                    pair = msdata.first_present_pair(ms_path, field, spw, scan, pairs)
+                    if not pair or stopping.is_set():
+                        continue
+                    try:
+                        msdata.cached_plane(
+                            ms_path,
+                            field,
+                            spw,
+                            scan,
+                            *pair,
+                            product,
+                            settings["column"],
+                            settings["model"],
+                            settings["gtable"],
+                            flagversion=msdata.NO_FLAGS,
+                            cache=app.state.plane_cache,
+                            ranked_pairs=pairs,
+                            scan_count=len(scans),
+                            preload=True,
+                        )
+                    except msdata.PreloadSkippedError:
+                        continue
+            except Exception as exc:  # noqa: BLE001 - a missing scan must not stop the pass
+                print(f"surfvis: cannot preload scan {scan}: {exc}", file=sys.stderr, flush=True)
+
     app.state.shutdown = shutdown
+    if preload and cache_bytes:
+        app.state.preloader = threading.Thread(target=preload_scans, name="surfvis-preload", daemon=True)
+        app.state.preloader.start()
     return app
 
 

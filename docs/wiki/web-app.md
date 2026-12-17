@@ -4,7 +4,7 @@ title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
 timestamp: 2026-12-17
-last_verified_commit: 50002e0
+last_verified_commit: c51f826
 ---
 
 # Chi-squared browser
@@ -627,7 +627,16 @@ and total duration. A request that missed the plane cache at least once
 is a miss even if a second lookup hit. The span table ranks by `self s`,
 excluding direct children. `total s` includes them. `outside spans` is
 the remainder of each request or task. Repeated spans are combined in
-the response header. The JSON log keeps each call.
+the response header and grouped by name and depth on stderr. The JSON
+log keeps each call. `TASK preload selection` selects the pooled outliers,
+and `TASK preload` tracks each background scan. `scan read slot` measures
+queueing at the shared miss limit. `baselines_read` counts the pairs read
+from the main visibility column, including additional pairs. The cache
+counts `prefetched_planes`, `prefetch_hits` on first use, and
+`prefetch_skipped` if viewed planes leave no room. A failed batch retried
+for just the requested pair increments `batch_fallbacks`. A disconnected
+request detected before starting an MS read increments `cancelled_reads`
+and records HTTP 499.
 
 - Compare `zarr: open group`, `zarr: scan totals`, `stale markers` and
   `render template` on the first and repeated heatmap.
@@ -641,7 +650,8 @@ the response header. The JSON log keeps each call.
 - In the browser console, enable debug messages and filter for `[surfvis]`.
   Each successful band reports milliseconds. `toHeaders` includes
   `server`. `body` measures the wait for the remaining response,
-  `decode` parses it, and `render` covers canvas commands up to the
+  `decode` parses it, `waitForOrder` measures waiting for earlier bands
+  after decoding and `render` covers canvas commands up to the
   return from drawing. `elapsed` starts with the current batch of visible
   bands. Browser measurements stay in the console.
 
@@ -792,8 +802,12 @@ is ambiguous and rejected.
   fractions. The header includes `scan`, `missing_slots` and a `data_stamp`
   for the MS generation and gain table modification time. `meta=true`
   still supplies times and frequencies for other callers.
-- The canvas fetches one visible band at a time, starting with the selected
-  scan when visible, painting each as it arrives. An unavailable band is
+- The canvas pipelines up to `--scan-concurrency` visible band requests
+  (default 2, range 1–6). Each worker takes its next job as soon as a
+  fetch finishes. `readBands` yields results in selection order,
+  starting with the selected scan when visible, so network timing cannot
+  change the colour scale. A new viewport aborts the in-flight requests and
+  discards queued jobs. An unavailable band is
   labelled and the rest continue. The first successful band sets one colour
   range for the panel. The browser remembers this range per baseline, reference
   scan, recipe and data stamp, even when changing flag sources with that band
@@ -803,7 +817,8 @@ is ambiguous and rejected.
   pans. Reset view or `0` restores full extent. The viewport survives baseline
   changes, separately for the overview and individual scans. After 150 ms of
   rest the widget requests visible blocks at screen resolution. A new batch
-  or panel aborts the old fetch and drops queued reads. An MS read already
+  or panel aborts old fetches and drops queued reads. The server checks
+  for a disconnect after waiting on a batch or a read slot. An MS read already
   running in a server thread can still finish.
 - Clicking a band changes only the waterfall. The heatmap and histogram
   retain their original scope. A single-scan waterfall resolves flag indices
@@ -920,12 +935,41 @@ entry's eviction, so colours do not move on
 zoom, on a flag edit or on a switch of flag version (what changes on screen
 is the flags), and are not recomputed.
 
-Concurrent misses for the same plane (two tabs, a quick double click) wait on
-a per-key lock (`_Coalescer`) for the first read rather than each reading the MS;
-`lru_cache` does not coalesce them. A miss still peaks at roughly 1-2 GB at
-MeerKAT scale while the plane is formed; the waterfall passes `weight=None`
-to `products.form`, so unit weights are a broadcast view rather than a
-float64 array per correlation.
+### Batched reads and preload
+
+`Matrix.ranked_pairs` ranks finite cross-correlations by descending χ²/dof
+for the upper heatmap. Pairs use sorted antenna names. A cache miss reads
+the clicked pair first in a list of up to `--batch-baselines` (default 32),
+filling the other slots from uncached pairs in that ranking. Auto-correlation
+requests, a disabled cache or a batch size of 1 skip the additional pairs.
+A missing neighbour or a padded baseline is skipped. The actual selection
+uses one xarray-ms outer index per visibility or model column, so baselines
+can share MS tiles. Each product is formed separately in the partition's
+own antenna order with its own row indices, gaps and gains. Batch input
+arrays can be freed after formation. Both data and model inputs reject
+FLAG and FLAG_ROW, including in the recorded recipe used for preloading.
+
+The server divides the retention budget by scan count and the input buffer
+allowance by concurrency to limit speculative reads. The requested pair
+always loads. Only the capacity left after accounting for viewed planes
+can go to speculative reads. Background preloading skips a scan if even
+one plane cannot fit its allowance. Admission rechecks the budget in rank
+order in case another request filled the cache during I/O.
+The limit on retained bytes excludes active work and library
+caches. Unused prefetched planes have a separate eviction queue and move
+to the ordinary LRU on first use. A viewed plane always takes priority.
+Overlapping misses for one scan and recipe share a lock and recheck the
+cache after waiting. A server-wide semaphore bounds concurrent miss reads
+across panels. Hits bypass this queue and still use the live FLAG lock.
+
+`--preload` starts a daemon thread for one pass across scans, using
+the first field and spectral window, the first product common to all scans,
+the pooled matrix ranking and its recorded recipe. The row map filters
+out pairs absent from each scan before picking its batch. It shares the same
+read limit and cache with interactive requests and skips the flag overlay.
+A scan error is reported and the pass continues. Shutdown stops the pass
+between scans. In-progress reads use the same process exit path as other
+waterfall reads. No separate reader process is started.
 
 The widget registers its document-level listeners with one
 `AbortController` and tears them down (with its `ResizeObserver` and any

@@ -29,11 +29,12 @@ import os
 import sys
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import xarray
@@ -515,6 +516,22 @@ def waterfall_layout(ms: str, field: int, spw: int, scan: int, scans: list[int])
     }
 
 
+def _recorded_baselines(ds: xarray.Dataset, part: "PartitionData") -> dict[tuple[str, str], int]:
+    """Map unordered antenna names to baseline IDs, omitting padded baselines."""
+    present = np.flatnonzero(part.row_map.max(axis=0, initial=-1) >= 0)
+    a, b = ds.baseline_antenna1_name.values, ds.baseline_antenna2_name.values
+    return {tuple(sorted((str(a[i]), str(b[i])))): int(i) for i in present}
+
+
+def first_present_pair(
+    ms: str, field: int, spw: int, scan: int, ranked: list[tuple[str, str]]
+) -> tuple[str, str] | None:
+    """Highest pooled outlier present in this scan, using just the row map."""
+    ds = _open(ms, field, spw, scan)
+    recorded = _recorded_baselines(ds, _partition(ds))
+    return next((pair for pair in ranked if pair in recorded), None)
+
+
 def has_baseline(ms: str, field: int, spw: int, scan: int, name1: str, name2: str) -> bool:
     """An MS without autos still has padded auto slots in the xarray grid."""
     ds = _open(ms, field, spw, scan)
@@ -834,7 +851,9 @@ def check(
         return [f"Cannot open {ms}: {exc}"]
 
     for role, name in (("column", column), ("model", model)):
-        if name and group.resolve(name) not in ds.data_vars:
+        if name and group.resolve(name) in (group.flag, "FLAG_ROW"):
+            problems.append(f"{role} {name!r} can only be used as a flag overlay")
+        elif name and group.resolve(name) not in ds.data_vars:
             problems.append(f"{role} {name!r} is not in this Measurement Set")
 
     labels_ = [str(p) for p in ds.polarization.values]
@@ -913,7 +932,7 @@ def waterfall(
     """
     if quantity not in QUANTITIES:
         raise ValueError(f"quantity must be one of {QUANTITIES}, got {quantity!r}")
-    wf = _with_flags(ms, _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable), flagversion)
+    wf = _with_flags(ms, _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable)[0], flagversion)
     return replace(wf, values=_quantity(wf.plane, quantity), quantity=quantity, rect=rect)
 
 
@@ -929,6 +948,33 @@ def _quantity(plane: np.ndarray, quantity: str) -> np.ndarray:
     return np.asarray(values, dtype=float)
 
 
+class _Recipe(NamedTuple):
+    ms: str
+    field: int
+    spw: int
+    scan: int
+    product: str
+    column: str
+    model: str
+    gtable: str
+    stamp: tuple[int, int | None]
+
+
+class PreloadSkippedError(Exception):
+    """No room to retain even the first plane of a background batch."""
+
+
+@dataclass(frozen=True)
+class _Batch:
+    """Independent allowances for retained planes and temporary column buffers."""
+
+    candidates: tuple[tuple[str, str], ...]
+    limit: int
+    plane_budget: int
+    input_budget: int
+    preload: bool
+
+
 def _formed(
     ms: str,
     field: int,
@@ -940,8 +986,9 @@ def _formed(
     column: str,
     model: str = "",
     gtable: str = "",
-) -> Waterfall:
-    """The formed complex plane, with only the flags the data itself implies.
+    batch: _Batch | None = None,
+) -> list[Waterfall]:
+    """The requested plane first, then any speculative planes, with only the flags the data itself implies.
 
     ``flags`` holds the grid's gaps and what the gains flag, not FLAG, so the
     result stays valid across flag writes. :func:`_with_flags` adds FLAG: a
@@ -949,92 +996,148 @@ def _formed(
     where any correlation it reads is flagged, so OR-ing those in afterwards
     is exact. ``values`` is None.
     """
-    ds = _open(ms, field, spw, scan)
     group = data_group(ms)
     resolved = group.resolve(column)
-    for name in (resolved, group.resolve(model) if model else None):
+    inputs = (resolved, group.resolve(model) if model else None)
+    for name in inputs:
+        if name in (group.flag, "FLAG_ROW"):
+            raise ValueError(f"{name} can only be used as a flag overlay")
+    ds = _open(ms, field, spw, scan)
+    for name in inputs:
         if name is not None and name not in ds.data_vars:
             raise KeyError(
                 f"Column {msv2_name(name)!r} not in this Measurement Set. Have: {sorted(map(msv2_name, ds.data_vars))}"
             )
 
-    # The grid is symmetric, so a click can ask for (q, p); the data is in
-    # xarray-ms's order, and gains, cross-hand labels and the title follow it.
-    k = baseline_index(ds, name1, name2)
-    name1, name2 = view_order(ds, name1, name2)
     part = _partition(ds)
-    rows = part.row_map[:, k].copy()
-    missing = rows < 0
-    if missing.all():
+    k = baseline_index(ds, name1, name2)
+    if (part.row_map[:, k] < 0).all():
         raise KeyError(f"No rows for {name1}-{name2} in scan {scan}")
-
     labels_ = [str(p) for p in ds.polarization.values]
-    gains = None
-    ant1 = ant2 = None
+    gains = tidx = None
+    ntime, nchan = ds.sizes["time"], ds.sizes["frequency"]
+    grid = ms_times(ds)
+    times = grid - MJD_UNIX_OFFSET
+    freqs = np.asarray(ds.frequency.values, dtype=float)
+    # Keep the requested baseline even if it alone exceeds the budget.
+    # Limit speculative work by both retained bytes and input array sizes.
+    ids = [k]
+    ant_a, ant_b = ds.baseline_antenna1_name.values, ds.baseline_antenna2_name.values
+    if batch:
+        size = (
+            9 * ntime * nchan
+            + times.nbytes
+            + freqs.nbytes
+            + ntime * (part.row_map.itemsize + int(part.flipped is not None))
+        )
+        if batch.preload and size > batch.plane_budget:
+            profiling.count("prefetch_skipped")
+            raise PreloadSkippedError
+
     if gtable:
         gains, names = _gains(ms, gtable, field, spw, scan, ds)
-        ntime = ds.sizes["time"]
-        ant1 = np.full(ntime, names.index(name1))
-        ant2 = np.full(ntime, names.index(name2))
+        tidx = gains.time_index(grid, grid)
     read = products.needed([product], labels_, full_jones=gains is not None and gains.full)
     corr_idx = [labels_.index(c) for c in read]
 
-    sel = {"baseline_id": k, "polarization": corr_idx}
-    with span(f"read {resolved}"):
-        vis = ds.variables[resolved].isel(sel).values
-        profiling.count("visibility_bytes", vis.nbytes)
-    mvis = None
-    if model:
-        with span(f"read {group.resolve(model)}"):
-            mvis = ds.variables[group.resolve(model)].isel(sel).values
-            profiling.count("model_bytes", mvis.nbytes)
-    # xarray-ms lays a regular (time, baseline) grid over the MS and fills gaps
-    # with NaN. Those slots hold no data, so treat them as flagged rather than
-    # letting them punch holes in the colour scale.
-    with span("mask gaps"):
-        gaps = ~np.isfinite(vis)
-        vis = np.where(gaps, 0, vis)
-        if mvis is not None:
-            mvis = np.where(np.isfinite(mvis), mvis, 0)
+    if batch and batch.candidates:
+        itemsize = ds.variables[resolved].dtype.itemsize
+        if model:
+            itemsize += ds.variables[group.resolve(model)].dtype.itemsize
+        limit = min(
+            batch.limit, batch.plane_budget // size, batch.input_budget // (ntime * nchan * len(read) * itemsize)
+        )
+        if limit > 1:
+            by_name = _recorded_baselines(ds, part)
+            for pair in batch.candidates:
+                i = by_name.get(pair)
+                if i is not None and i != k:
+                    ids.append(i)
+                    if len(ids) >= limit:
+                        break
 
-    tidx = None
-    if gains is not None:
-        grid = ms_times(ds)
-        tidx = gains.time_index(grid, grid)
-    with span("form product"):
-        plane, _, pflags = products.form(
-            [product],
-            read,
-            vis,
-            None,  # unit weights; the waterfall plots values only
-            gaps,
-            ant1,
-            ant2,
-            tidx=tidx,
-            gains=gains,
-            model=mvis,
+    # One outer selection per column lets arcae share tiles across baselines.
+    # Leave orientation, including flipped cross-hands, to xarray-ms.
+    def read_columns(indices: list[int]) -> tuple[np.ndarray, np.ndarray | None]:
+        sel = {"baseline_id": indices, "polarization": corr_idx}
+        with span(f"read {resolved}"):
+            data = ds.variables[resolved].isel(sel).values
+            profiling.count("visibility_bytes", data.nbytes)
+            profiling.count("baselines_read", len(indices))
+        models = None
+        if model:
+            with span(f"read {group.resolve(model)}"):
+                models = ds.variables[group.resolve(model)].isel(sel).values
+                profiling.count("model_bytes", models.nbytes)
+        return data, models
+
+    try:
+        data, models = read_columns(ids)
+    except (KeyError, IndexError, ValueError, RuntimeError, OSError):
+        if len(ids) == 1:
+            raise
+        # A bad neighbour must never hide a valid baseline.
+        profiling.count("batch_fallbacks")
+        ids = [k]
+        data, models = read_columns(ids)
+
+    def form_one(j: int, k: int) -> Waterfall:
+        # Keep temporary product/gain arrays to one baseline. No cached
+        # plane can retain a slice into either of the batch buffers.
+        name1, name2 = str(ant_a[k]), str(ant_b[k])
+        rows = part.row_map[:, k].copy()
+        missing = rows < 0
+        vis = data[:, j]
+        mvis = None if models is None else models[:, j]
+        # xarray-ms lays a regular (time, baseline) grid over the MS and fills gaps
+        # with NaN. Those slots hold no data, so treat them as flagged rather than
+        # letting them punch holes in the colour scale.
+        with span("mask gaps"):
+            gaps = ~np.isfinite(vis)
+            vis = np.where(gaps, 0, vis)
+            if mvis is not None:
+                mvis = np.where(np.isfinite(mvis), mvis, 0)
+
+        ant1 = ant2 = None
+        if gains is not None:
+            ant1 = np.full(ntime, names.index(name1))
+            ant2 = np.full(ntime, names.index(name2))
+        with span("form product"):
+            plane, _, pflags = products.form(
+                [product],
+                read,
+                vis,
+                None,  # unit weights; the waterfall plots values only
+                gaps,
+                ant1,
+                ant2,
+                tidx=tidx,
+                gains=gains,
+                model=mvis,
+            )
+
+        return Waterfall(
+            values=None,
+            flags=pflags[..., 0],
+            antenna1=name1,
+            antenna2=name2,
+            scan=scan,
+            column=_describe(msv2_name(resolved), msv2_name(group.resolve(model)) if model else "", gtable),
+            quantity="amp",
+            product=product,
+            rect=None,
+            length=baseline_length(ms, name1, name2),
+            times=times,
+            plane=plane[..., 0].astype(np.complex64, copy=False) if batch else plane[..., 0],
+            freqs=freqs,
+            flag_corrs=tuple(corr_idx),
+            rows=rows,
+            flipped=None if part.flipped is None else part.flipped[:, k].copy(),
+            labels=tuple(labels_),
+            missing_slots=tuple(np.flatnonzero(missing).tolist()),
         )
 
-    return Waterfall(
-        values=None,
-        flags=pflags[..., 0],
-        antenna1=name1,
-        antenna2=name2,
-        scan=scan,
-        column=_describe(msv2_name(resolved), msv2_name(group.resolve(model)) if model else "", gtable),
-        quantity="amp",
-        product=product,
-        rect=None,
-        length=baseline_length(ms, name1, name2),
-        times=ms_times(ds) - MJD_UNIX_OFFSET,
-        plane=plane[..., 0],
-        freqs=np.asarray(ds.frequency.values, dtype=float),
-        flag_corrs=tuple(corr_idx),
-        rows=rows,
-        flipped=None if part.flipped is None else part.flipped[:, k].copy(),
-        labels=tuple(labels_),
-        missing_slots=tuple(np.flatnonzero(missing).tolist()),
-    )
+    return [form_one(j, i) for j, i in enumerate(ids)]
 
 
 def product_correlations(ms: str, field: int, spw: int, scan: int, product: str, gtable: str = "") -> list[int]:
@@ -1083,6 +1186,10 @@ def cached_plane(
     flagversion: str = "",
     *,
     cache: "PlaneCache | None" = None,
+    ranked_pairs: list[tuple[str, str]] | None = None,
+    scan_count: int = 1,
+    preload: bool = False,
+    check_active: Callable[[], None] | None = None,
 ) -> Waterfall:
     """One baseline's formed complex plane, cached so zooming does not re-read the MS.
 
@@ -1105,15 +1212,13 @@ def cached_plane(
         cache = _cached_plane
     # Canonicalise only the lookup. _formed follows the MS orientation.
     name1, name2 = sorted((name1, name2))
-    key = (ms, field, spw, scan, name1, name2, product, column, model, gtable)
     stamp = (_generation(ms), _gtable_stamp(gtable))
-    with _PLANES.hold(key, "cached_plane"):
-        entry = cache.get(key, stamp)
-    limits = _LIMITS.setdefault(key + stamp, {})
+    recipe = _Recipe(ms, field, spw, scan, product, column, model, gtable, stamp)
+    pair = (name1, name2)
+    entry = cache.get(recipe, pair, ranked_pairs, scan_count, preload, check_active)
+    limits = _LIMITS.setdefault((recipe, pair), {})
     return replace(_with_flags(ms, entry, flagversion), limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}")
 
-
-_PLANES = _Coalescer()
 
 # Colour limits per plane (cached_plane's key plus the data's stamp), kept
 # outside the plane LRU: an evicted plane read again must keep the scale it
@@ -1124,46 +1229,153 @@ _LIMITS: dict[tuple, dict] = {}
 
 
 class PlaneCache:
-    """Byte-bounded LRU of formed planes. Callers coalesce misses per key."""
+    """Byte-bounded planes. Speculation may never evict a viewed plane."""
 
-    def __init__(self, budget: int) -> None:
+    def __init__(self, budget: int, batch_baselines: int = 1, scan_concurrency: int = 2) -> None:
         if budget < 0:
             raise ValueError("Waterfall cache budget must be non-negative")
+        if batch_baselines < 1 or scan_concurrency < 1:
+            raise ValueError("Batch size and scan concurrency must be positive")
         self.budget = budget
+        self.batch_baselines = batch_baselines
+        self.scan_concurrency = scan_concurrency
         self._entries: OrderedDict[tuple, tuple[Waterfall, int]] = OrderedDict()
+        self._pending: OrderedDict[tuple, tuple[Waterfall, int]] = OrderedDict()
         self._bytes = 0
+        self._viewed_bytes = 0
         self._lock = threading.Lock()
+        self._loading = _Coalescer()
+        self._readers = threading.BoundedSemaphore(scan_concurrency)
 
     def cache_clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._pending.clear()
             self._bytes = 0
+            self._viewed_bytes = 0
 
-    def get(self, key: tuple, stamp: tuple) -> Waterfall:
-        full_key = key + stamp
+    def _lookup(self, key: tuple, preload: bool) -> Waterfall | None:
         with self._lock:
-            if full_key in self._entries:
-                profiling.count("plane_hits")
-                self._entries.move_to_end(full_key)
-                return self._entries[full_key][0]
+            if key in self._pending and not preload:
+                self._entries[key] = self._pending.pop(key)
+                self._viewed_bytes += self._entries[key][1]
+                profiling.count("prefetch_hits")
+            if key in self._entries:
+                if not preload:
+                    self._entries.move_to_end(key)
+                return self._entries[key][0]
+            if key in self._pending:
+                return self._pending[key][0]
+            return None
 
-        profiling.count("plane_misses")
-        with span("cached_plane: miss"):
-            wf = _formed(*key)
-            wf = replace(wf, plane=wf.plane.astype(np.complex64, copy=False))
-        size = sum(a.nbytes for a in (wf.plane, wf.flags, wf.times, wf.freqs, wf.rows, wf.flipped) if a is not None)
-        if size <= self.budget:
-            with self._lock:
+    def _store(self, recipe: _Recipe, planes: list[Waterfall], preload: bool) -> None:
+        # Another concurrent batch might have filled the cache while this
+        # one was reading. Admit in rank order without evicting earlier
+        # members of this batch, even if only a subset now fits.
+        with self._lock:
+            admitted = 0
+            for i, wf in enumerate(planes):
+                key = (recipe, tuple(sorted((wf.antenna1, wf.antenna2))))
+                if key in self._entries or key in self._pending:
+                    continue
+                size = sum(
+                    a.nbytes for a in (wf.plane, wf.flags, wf.times, wf.freqs, wf.rows, wf.flipped) if a is not None
+                )
+                speculative = preload or i > 0
+                if speculative and self._viewed_bytes + admitted + size > self.budget:
+                    profiling.count("prefetch_skipped", len(planes) - i)
+                    break
+                if size > self.budget:
+                    profiling.count("plane_bypasses")
+                    break
                 while self._bytes + size > self.budget:
-                    _, (_, old_size) = self._entries.popitem(last=False)
-                    profiling.count("plane_evictions")
+                    if self._pending:
+                        _, (_, old_size) = self._pending.popitem(last=False)
+                    else:
+                        _, (_, old_size) = self._entries.popitem(last=False)
+                        self._viewed_bytes -= old_size
                     self._bytes -= old_size
-                self._entries[full_key] = wf, size
+                    profiling.count("plane_evictions")
+                if speculative:
+                    self._pending[key] = wf, size
+                    admitted += size
+                    profiling.count("prefetched_planes")
+                else:
+                    self._entries[key] = wf, size
+                    self._viewed_bytes += size
                 self._bytes += size
                 profiling.count("plane_insert_bytes", size)
-        else:
-            profiling.count("plane_bypasses")
-        return wf
+
+    def _batch(
+        self,
+        recipe: _Recipe,
+        pair: tuple[str, str],
+        ranked_pairs: list[tuple[str, str]] | None,
+        scan_count: int,
+        preload: bool,
+    ) -> _Batch:
+        with self._lock:
+            capacity = min(self.budget - self._viewed_bytes, self.budget // max(scan_count, 1))
+            # Filter unavailable neighbours before applying the batch limit
+            # in _formed, where the partition's row map is available.
+            candidates = ()
+            if capacity and ranked_pairs and self.batch_baselines > 1:
+                candidates = tuple(
+                    other
+                    for other in ranked_pairs
+                    if other != pair and (recipe, other) not in self._entries and (recipe, other) not in self._pending
+                )
+        return _Batch(candidates, self.batch_baselines, capacity, self.budget // self.scan_concurrency, preload)
+
+    def get(
+        self,
+        recipe: _Recipe,
+        pair: tuple[str, str],
+        ranked_pairs: list[tuple[str, str]] | None,
+        scan_count: int,
+        preload: bool,
+        check_active: Callable[[], None] | None,
+    ) -> Waterfall:
+        full_key = (recipe, pair)
+        # Coalesce all misses sharing this scan and waterfall recipe. A
+        # second request may be one of the first batch's other baselines.
+        hit = self._lookup(full_key, preload)
+        if hit is not None:
+            profiling.count("plane_hits")
+            return hit
+        with self._loading.hold(recipe, "cached_plane"):
+            if check_active:
+                check_active()
+            hit = self._lookup(full_key, preload)
+            if hit is not None:
+                profiling.count("plane_hits")
+                return hit
+            profiling.count("plane_misses")
+            with span("scan read slot"):
+                waited = not self._readers.acquire(blocking=False)
+                if waited:
+                    self._readers.acquire()
+            try:
+                if waited and check_active:
+                    check_active()
+                batch = self._batch(recipe, pair, ranked_pairs, scan_count, preload)
+                with span("cached_plane: miss"):
+                    planes = _formed(
+                        recipe.ms,
+                        recipe.field,
+                        recipe.spw,
+                        recipe.scan,
+                        *pair,
+                        recipe.product,
+                        recipe.column,
+                        recipe.model,
+                        recipe.gtable,
+                        batch,
+                    )
+                self._store(recipe, planes, preload)
+                return planes[0]
+            finally:
+                self._readers.release()
 
 
 DEFAULT_CACHE_BYTES = 512 * 1024**2
