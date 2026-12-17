@@ -3,10 +3,15 @@ type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
 timestamp: 2026-12-17
-last_verified_commit: 55481a6
+last_verified_commit: f478126
 ---
 
 # Wiki changelog
+
+## 2026-12-17 — Configurable waterfall cache (verified at `f478126`)
+
+- Documented [the server cache](web-app.md#plane-cache), its memory budget
+  and how `serve --cache-gib` reaches the reload worker.
 
 ## 2026-12-17 — Observation summaries (verified at `55481a6`)
 

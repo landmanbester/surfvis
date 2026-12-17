@@ -1062,6 +1062,8 @@ def cached_plane(
     model: str = "",
     gtable: str = "",
     flagversion: str = "",
+    *,
+    cache: "PlaneCache | None" = None,
 ) -> Waterfall:
     """One baseline's formed complex plane, cached so zooming does not re-read the MS.
 
@@ -1080,11 +1082,13 @@ def cached_plane(
     Keyed on the baseline as xarray-ms presents it, so the two cells of the
     symmetric heatmap share one entry instead of each reading the MS.
     """
+    if cache is None:
+        cache = _cached_plane
     name1, name2 = view_order(_open(ms, field, spw, scan), name1, name2)
     key = (ms, field, spw, scan, name1, name2, product, column, model, gtable)
     stamp = (_GENERATIONS.get(ms, 0), _gtable_stamp(gtable))
     with _PLANES.hold(key, "cached_plane"):
-        entry = _cached_plane.get(key, stamp)
+        entry = cache.get(key, stamp)
     limits = _LIMITS.setdefault(key + stamp, {})
     return replace(
         _with_flags(ms, field, spw, scan, entry, flagversion), limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}"
@@ -1101,10 +1105,12 @@ _PLANES = _Coalescer()
 _LIMITS: dict[tuple, dict] = {}
 
 
-class _PlaneCache:
+class PlaneCache:
     """Byte-bounded LRU of formed planes. Callers coalesce misses per key."""
 
     def __init__(self, budget: int) -> None:
+        if budget < 0:
+            raise ValueError("Waterfall cache budget must be non-negative")
         self.budget = budget
         self._entries: OrderedDict[tuple, tuple[Waterfall, int]] = OrderedDict()
         self._bytes = 0
@@ -1136,7 +1142,10 @@ class _PlaneCache:
         return wf
 
 
-_cached_plane = _PlaneCache(512 * 1024**2)
+DEFAULT_CACHE_BYTES = 512 * 1024**2
+# Direct callers outside serve share a default cache. Each server owns its
+# own budget. The MS generation in the key invalidates entries in all caches.
+_cached_plane = PlaneCache(DEFAULT_CACHE_BYTES)
 
 
 def _gtable_stamp(gtable: str) -> int | None:

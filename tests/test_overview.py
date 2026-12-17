@@ -110,20 +110,20 @@ def test_overview_reuses_planes_without_taql(tmp_path: Path, monkeypatch: pytest
 
 
 @needs_web
-def test_byte_budget_evicts_the_least_recent_plane(tiny_ms: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_byte_budget_evicts_the_least_recent_plane(tiny_ms: dict) -> None:
     from surfvis.web import msdata
 
     def read(q: int) -> np.ndarray:
-        return msdata.cached_plane(tiny_ms["path"], 0, 0, 1, "m000", f"m00{q}", "XX", "DATA").plane
+        return msdata.cached_plane(tiny_ms["path"], 0, 0, 1, "m000", f"m00{q}", "XX", "DATA", cache=cache).plane
 
     size = 9 * 12 * 32 + 8 * (12 + 32)
-    monkeypatch.setattr(msdata, "_cached_plane", msdata._PlaneCache(2 * size))
+    cache = msdata.PlaneCache(2 * size)
     first, second = read(1), read(2)
     assert read(1) is first
     read(3)
     assert read(1) is first
     assert read(2) is not second
-    monkeypatch.setattr(msdata, "_cached_plane", msdata._PlaneCache(size - 1))
+    cache = msdata.PlaneCache(size - 1)
     assert read(1) is not read(1)
 
 
@@ -260,3 +260,60 @@ def test_log_histogram_includes_extremes(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(Axes, "hist", check_histogram)
     assert render.histogram_png(values, norm).startswith(b"\x89PNG")
+
+
+@needs_web
+def test_server_cache_budget_controls_drill_down(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An overview and a zoom share data within one server, while FLAG stays live."""
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web import msdata
+    from surfvis.web.app import create_app
+
+    msdata.invalidate(chi2_zarr["ms"]["path"])
+    reads, flags = [], []
+    form, read_flags = msdata._formed, msdata._baseline_flags
+    monkeypatch.setattr(msdata, "_formed", lambda *a: reads.append(1) or form(*a))
+    monkeypatch.setattr(msdata, "_baseline_flags", lambda *a: flags.append(1) or read_flags(*a))
+    cached = TestClient(create_app(chi2_zarr["zarr"], warm=False, cache_bytes=64 * 1024**3))
+    uncached = TestClient(create_app(chi2_zarr["zarr"], warm=False, cache_bytes=0))
+    url = "/waterfall.bin?field=0&spw=0&scan=all&c=XX&p=1&q=5&band=2"
+    assert cached.get(url + "&max_t=2").status_code == 200
+    assert cached.get(url + "&t0=2&t1=5").status_code == 200
+    assert len(reads) == 1 and len(flags) == 2
+    assert uncached.get(url).status_code == 200
+    assert uncached.get(url).status_code == 200
+    assert cached.get(url).status_code == 200
+    assert len(reads) == 3 and len(flags) == 5
+    msdata.invalidate(chi2_zarr["ms"]["path"])
+    assert cached.get(url).status_code == 200
+    assert len(reads) == 4
+
+
+@needs_web
+def test_serve_cache_gib(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check both CLI launch paths without listening on a socket or reserving memory."""
+    import os
+
+    import uvicorn
+    from typer.testing import CliRunner
+
+    from surfvis.cli import app
+    from surfvis.web import app as web_app
+    from surfvis.web import server
+
+    budgets = []
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(server, "run", lambda app, **kw: budgets.append(app.state.plane_cache.budget))
+    monkeypatch.setattr(
+        uvicorn, "run", lambda *a, **kw: budgets.append(web_app.app_from_env().state.plane_cache.budget)
+    )
+    runner = CliRunner()
+    args = ["serve", "--data", str(chi2_zarr["zarr"])]
+    for options in ([], ["--cache-gib", "64"], ["--cache-gib", "1.25", "--reload"], ["--cache-gib", "0"]):
+        result = runner.invoke(app, args + options)
+        assert result.exit_code == 0, result.output
+    assert budgets == [512 * 1024**2, 64 * 1024**3, 1280 * 1024**2, 0]
+    for bad in ("-1", "nan", "inf"):
+        assert runner.invoke(app, args + ["--cache-gib", bad]).exit_code == 2

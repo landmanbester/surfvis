@@ -27,7 +27,7 @@ EXPECTED = {
     "test_unflag.py": (8, 8),
     "test_recompute.py": (10, 10),
     "test_install.py": (2, 0),
-    "test_overview.py": (9, 9),
+    "test_overview.py": (11, 11),
     "test_planes.py": (9, 0),
     "test_precommit.py": (1, 0),
     "test_products.py": (9, 0),

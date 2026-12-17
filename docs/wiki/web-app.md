@@ -4,7 +4,7 @@ title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
 timestamp: 2026-12-17
-last_verified_commit: 55481a6
+last_verified_commit: f478126
 ---
 
 # Chi-squared browser
@@ -841,8 +841,14 @@ JSON `/flag` needs: field, spw, scan, p, q, product, gtable, flagversion) and
 
 ### Plane cache
 
-`msdata.cached_plane` keeps up to 512 MiB of formed arrays in a
-least-recently-used cache. A larger plane bypasses the cache. The budget covers
+`serve --cache-gib` sets the per-server limit for the least-recently-used
+waterfall plane cache. The default is 0.5 GiB (512 MiB). Fractional values
+are allowed and zero disables retention. The CLI passes bytes to
+`create_app` directly or via `SURFVIS_SERVE_CACHE_BYTES` for `--reload`.
+Each app shares one `msdata.PlaneCache` across all browser sessions and
+uses it for both display and colour-limit reads. It grows on demand.
+Direct callers of `msdata.cached_plane` without a cache use a separate
+default cache. A plane larger than the budget bypasses the cache. The budget covers
 complex values, intrinsic flags, times and frequencies. Transient allocations
 during formation are separate. The key is
 the MS's generation (bumped by `_open` when the storage fingerprint moves for a
@@ -855,8 +861,9 @@ reads is flagged, and the plane's values do not depend on flags. The antennas ar
 the two mirrored cells of the heatmap share an entry: keyed on the clicked
 order, the second cell re-read the MS (5.8 s on com08). It is **not** keyed on quantity or on the heatmap's product, so
 another quantity, or the same baseline reached from another heatmap, hits the
-cache, and so does a flag edit or another flag version. `invalidate(ms)` clears
-it, for data-column rewrites. An entry holds the plane as complex64 and the flags as
+cache, and so does a flag edit or another flag version. After `invalidate(ms)`
+the next open advances the MS generation, so prior entries cannot be reused.
+An entry holds the plane as complex64 and the flags as
 bool, `values` is dropped: about 9 bytes per cell, so 450 x 32768 is ~130 MB and
 24 scans of 225 x 1024 occupy about 48 MiB for one baseline. Colour limits are cached per quantity and plane in `_LIMITS`
 (handed out as `Waterfall.limits`), whatever the flag version and beyond the

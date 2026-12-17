@@ -67,10 +67,24 @@ def serve(
             rich_help_panel="Server",
         ),
     ] = None,
+    cache_gib: Annotated[
+        float,
+        typer.Option(
+            min=0.0,
+            help="Waterfall plane cache limit in GiB, shared across browser sessions. "
+            "Grows on demand. Set to 0 to disable caching.",
+            rich_help_panel="Server",
+        ),
+    ] = 0.5,
 ):
     """
     Browse surfchi2 output and plot baseline waterfalls on demand.
     """
+    try:
+        cache_bytes = int(cache_gib * 1024**3)
+    except (ValueError, OverflowError) as exc:
+        raise typer.BadParameter("Expected a finite size in GiB.", param_hint="--cache-gib") from exc
+
     try:
         import msv4_utils  # noqa: F401
         import uvicorn
@@ -86,7 +100,7 @@ def serve(
         raise typer.BadParameter(f"The web interface needs the optional extras: {hint} ({exc})") from exc
 
     mode = "flagging ENABLED -- FLAG may be modified" if allow_flagging else "read-only"
-    typer.echo(f"surfvis serving {data} on http://{host}:{port} ({mode})")
+    typer.echo(f"surfvis serving {data} on http://{host}:{port} ({mode}, waterfall cache {cache_gib:g} GiB)")
     if host not in ("127.0.0.1", "localhost", "::1"):
         typer.echo(
             f"warning: listening on {host} without authentication; anyone who can reach it can use it"
@@ -96,7 +110,9 @@ def serve(
     if not reload:
         from surfvis.web import server
 
-        app = create_app(data, ms, gtables=gtable, allow_flagging=allow_flagging, profile=profile)
+        app = create_app(
+            data, ms, gtables=gtable, allow_flagging=allow_flagging, profile=profile, cache_bytes=cache_bytes
+        )
         server.run(app, host=host, port=port)  # exits the process
         return
 
@@ -111,6 +127,7 @@ def serve(
     os.environ[web_app.ENV_GTABLES] = os.pathsep.join(gtable or [])
     os.environ[web_app.ENV_FLAGGING] = "1" if allow_flagging else ""
     os.environ[web_app.ENV_PROFILE] = str(profile) if profile is not None else ""
+    os.environ[web_app.ENV_CACHE_BYTES] = str(cache_bytes)
     uvicorn.run(
         "surfvis.web.app:app_from_env",
         factory=True,

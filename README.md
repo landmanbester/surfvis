@@ -182,9 +182,23 @@ Useful flags:
 | `--gtable` | none | A gain term the waterfall may offer (repeatable). The term `chi2` used, and terms in `*.qc` directories next to the MS, are offered anyway; no other path is opened. |
 | `--host` | `127.0.0.1` | Use `0.0.0.0` in a container, or to accept remote connections. |
 | `--port` | `8000` | Change if the port is taken. |
+| `--cache-gib` | `0.5` | Waterfall plane cache limit in GiB per server. Fractional sizes work. Use `0` to disable it. |
 | `--allow-flagging` | off | Let the browser write FLAG (see below). |
 | `--reload` | off | Development only. |
 | `--profile DIR` | off | Time every request: a per-step breakdown is printed, appended to `DIR/spans.jsonl` and sent as a `Server-Timing` header (the browser's network panel shows it). Requests over a second also leave a cProfile dump in `DIR`. `python -m surfvis.web.profiling DIR` totals the steps. |
+
+For a large observation on a machine with plenty of RAM, try a 64 GiB cache
+to keep more scans available while zooming or switching baselines.
+
+```bash
+surfvis serve --data /data/chi2.zarr --cache-gib 64
+```
+
+The cache grows on demand and is shared across browser sessions. It keeps
+full-resolution waterfall planes and evicts the least recently used first.
+Allow extra memory for the MS index, active requests and other processes.
+Zooming still requests a fresh view and reads current flags. A larger cache
+helps repeat visits once the planes have been read.
 
 `--host 127.0.0.1` means nothing outside the machine can reach it. That is the
 right default; to view it from your laptop, forward the port rather than

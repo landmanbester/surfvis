@@ -200,7 +200,8 @@ the MSv4 view unless `FEED` (validated against ANTENNA1/2), `STATE`, and the
 **`--dataout` and `--imagesout` are deleted and recreated** on every `chi2` run.
 
 **The canvas waterfall's plane cache is memory-heavy.** `msdata.cached_plane`
-keeps up to 512 MiB of arrays in a byte-bounded LRU. A 450 x 32768 plane
+uses the server's byte-bounded LRU (`serve --cache-gib`, default 0.5 GiB,
+zero disables retention). A 450 x 32768 plane
 costs ~130 MB at 9 bytes per cell. Keep it complex64 and never cache `values`.
 Read waterfall flags using xarray-ms's existing `row_map` and `flipped` via
 `msdata._partition`. A TaQL pass per scan in the viewer costs minutes on

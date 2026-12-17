@@ -818,7 +818,14 @@ def test_waterfall_bin_reads_the_ms_once_across_heatmaps(chi2_zarr, monkeypatch)
     assert (first["quantity"], second["quantity"]) == ("amp", "phase")
     assert len(calls) == 1
     cached = msdata.cached_plane(
-        chi2_zarr["ms"]["path"], 0, 0, 1, *chi2_zarr["ms"]["antenna_names"][1:6:4], "XX", "RESIDUAL"
+        chi2_zarr["ms"]["path"],
+        0,
+        0,
+        1,
+        *chi2_zarr["ms"]["antenna_names"][1:6:4],
+        "XX",
+        "RESIDUAL",
+        cache=client.app.state.plane_cache,
     )
     assert cached.plane.dtype == np.complex64 and cached.values is None
 

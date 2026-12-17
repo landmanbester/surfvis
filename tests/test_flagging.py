@@ -226,7 +226,7 @@ def test_colours_come_from_flag_whatever_flags_are_shown(chi2_zarr, writable_ms)
     # The scale holds through a later edit, and through the plane being evicted and read again.
     flagger.apply(0, 0, 1, names[0], names[2], np.array(_rect(6, 8, 0, 31)), corr_idx=[0])
     assert get("&flagversion=clean")[0] == get("")[0] == live
-    msdata._cached_plane.cache_clear()
+    client.app.state.plane_cache.cache_clear()
     assert get("&flagversion=clean")[0] == live
 
     # FLAG over the whole baseline leaves nothing to scale by: the data with no flags does.

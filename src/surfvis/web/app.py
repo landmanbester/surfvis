@@ -28,6 +28,7 @@ HERE = Path(__file__).parent
 ENV_DATA, ENV_MS, ENV_GTABLES = "SURFVIS_SERVE_DATA", "SURFVIS_SERVE_MS", "SURFVIS_SERVE_GTABLES"
 ENV_FLAGGING = "SURFVIS_SERVE_ALLOW_FLAGGING"
 ENV_PROFILE = "SURFVIS_SERVE_PROFILE"
+ENV_CACHE_BYTES = "SURFVIS_SERVE_CACHE_BYTES"
 
 
 class FlagRequest(BaseModel):
@@ -96,6 +97,7 @@ def app_from_env() -> FastAPI:
         gtables=gtables,
         allow_flagging=bool(os.environ.get(ENV_FLAGGING)),
         profile=os.environ.get(ENV_PROFILE) or None,
+        cache_bytes=int(os.environ.get(ENV_CACHE_BYTES, msdata.DEFAULT_CACHE_BYTES)),
     )
 
 
@@ -106,6 +108,7 @@ def create_app(
     allow_flagging: bool = False,
     profile: str | Path | None = None,
     warm: bool = True,
+    cache_bytes: int = msdata.DEFAULT_CACHE_BYTES,
 ) -> FastAPI:
     """Build the app around one chi-squared dataset.
 
@@ -124,6 +127,7 @@ def create_app(
         warm: Open a scan and build its xarray-ms index in the background while its
             heatmap is on screen, so the first waterfall does not wait for
             that (on a large MS, the better part of a minute).
+        cache_bytes: Maximum bytes of waterfall planes retained by this server. Zero disables retention.
 
     Returns:
         A configured :class:`fastapi.FastAPI` instance.
@@ -131,6 +135,7 @@ def create_app(
     profiling.enable(profile)
     store = Chi2Store(data)
     app = FastAPI(title="surfvis")
+    app.state.plane_cache = msdata.PlaneCache(cache_bytes)
     app.add_middleware(profiling.ProfileMiddleware)
     app.mount("/static", RevalidatedStaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
@@ -564,6 +569,7 @@ def create_app(
         name1, name2 = _baseline(matrix, p, q)
         settings = _waterfall_settings(matrix, product, column, model, gtable, flagversion, quantity, name1 == name2)
         settings.pop("quantity")
+        settings.pop("flagversion")
         if not _allowed(settings["gtable"]):
             raise HTTPException(status_code=403, detail="That gain table is not one this server offers.")
         # Resolve the baseline by name and the recipe from the reference
@@ -574,16 +580,22 @@ def create_app(
             scan = band
         elif scan == "all":
             raise HTTPException(status_code=400, detail="A waterfall block needs one scan band")
-        try:
-            wf = msdata.cached_plane(
+
+        def read_plane(version: str) -> msdata.Waterfall:
+            return msdata.cached_plane(
                 ms_path,
                 field,
                 spw,
                 scan,
                 name1,
                 name2,
+                cache=app.state.plane_cache,
+                flagversion=version,
                 **settings,
             )
+
+        try:
+            wf = read_plane(flagversion)
         except (KeyError, IndexError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -603,12 +615,8 @@ def create_app(
                 # drawn: every flag version, "none" and later edits share it, so
                 # switching flags never rescales. When FLAG leaves nothing to scale
                 # by, it comes from the data with no flags at all.
-                def plane_with(version):
-                    if version == settings["flagversion"]:
-                        return wf
-                    return msdata.cached_plane(
-                        ms_path, field, spw, scan, name1, name2, **{**settings, "flagversion": version}
-                    )
+                def plane_with(version: str) -> msdata.Waterfall:
+                    return wf if version == flagversion else read_plane(version)
 
                 basis = plane_with("")
                 if not (~basis.flags & np.isfinite(basis.plane)).any():
