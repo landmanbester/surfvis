@@ -3,10 +3,15 @@ type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
 timestamp: 2026-12-17
-last_verified_commit: f478126
+last_verified_commit: 2a68dd0
 ---
 
 # Wiki changelog
+
+## 2026-12-17 — Scan navigation and recomputation (verified at `2a68dd0`)
+
+- Updated [the web app](web-app.md) for failed navigation, pending edits,
+  interrupted flag refreshes and recomputing reordered scans in a combined summary.
 
 ## 2026-12-17 — Configurable waterfall cache (verified at `f478126`)
 

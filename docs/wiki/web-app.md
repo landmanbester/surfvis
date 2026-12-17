@@ -4,7 +4,7 @@ title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
 timestamp: 2026-12-17
-last_verified_commit: f478126
+last_verified_commit: 2a68dd0
 ---
 
 # Chi-squared browser
@@ -501,9 +501,12 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   back) after it; an apply and its undo both after cancel. The diagonal is
   never stale (autos have no χ²). All of this relies on `chi2` and `serve`
   sharing a clock. `GET /stale` returns `{edits, cells (upper triangle),
-  recomputed, can_recompute, why_not}`, also embedded in `#grid-data`;
-  `static/stale.mjs` turns it into markers (both triangles), the note, the
-  button label and the provenance line; `app.js` applies them on every
+  recomputed, can_recompute, why_not, note}`, also embedded in `#grid-data`.
+  The server supplies the same note for initial display and later updates.
+  In All scans it lists which scans can be recomputed individually and
+  which need a fresh `chi2` run. A read-only server offers only the latter.
+  `static/stale.mjs` supplies markers for both triangles, the button label
+  and the provenance line. `app.js` applies them on every
   heatmap render and fetches `/stale` again on `surfvis:flagged`, which
   `flagtool.mjs` dispatches after an apply or undo. Reading the log rather
   than the process's stack means edits by other sessions and from before a
@@ -523,7 +526,10 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   the column's float32 for `SIGMA_SPECTRUM` (float64 differed from `chi2` by
   1e-8). Tests pin agreement with `chi2` to 1e-9 for plain residuals, gains
   with Stokes I and V, random weights, `SIGMA_SPECTRUM` and reversed rows.
-  Every product is recomputed for the stale cells; the cost is the reads.
+  Each pair of group indices is mapped through antenna names to MS row IDs
+  before selecting baselines. Gains use MS antenna order. The result retains
+  the group's pair order even if that scan omits or reorders antennas.
+  Every product is recomputed for the stale cells.
   `Chi2Store.write_cells` sets both triangles of `chi2` and `counts`, stamps
   the cells' `computed` with the time the job **started** (before it read
   FLAG, so an edit made meanwhile stays stale; taken under the `Flagger`
@@ -535,10 +541,11 @@ and the selection tool in `static/wf/` (see "Selection on the canvas"). Terms
   mid-write leaves the cells stale, to be recomputed again (a heatmap read
   between the `chi2` and `counts` writes can see a mixed cell, still marked
   stale). The browser polls the job by its id (another tab's job or a
-  restart ends the poll and re-enables the button), then fetches the
-  heatmap and swaps it in itself, dropping it if the user has moved to
-  another scan: an htmx swap would follow the waterfall, and a flag to
-  suppress that leaked when the request failed. `--imagesout` PNGs are not touched.
+  restart ends the poll and re-enables the button). On completion it
+  refreshes the heatmap and histogram if the current summary contains
+  that scan, including All scans. It waits for any pending navigation
+  and ignores responses for a superseded grid, even on the same scan.
+  The waterfall stays in place. `--imagesout` PNGs are unchanged.
 - **Never open a possibly broken MS in the server process.** `_opens()`
   probes in a child process: a failed arcae open of the broken MS left a read
   lock in casacore's in-process lock registry (`FileLocker::acquire` waits on
@@ -729,6 +736,10 @@ The overview covers `Chi2Store.scan_numbers(field, spw)` in actual start-time
 order. Missing partitions are listed. A scan matching multiple partitions
 is ambiguous and rejected.
 
+- Starting a panel request immediately retires the previous edit tool.
+  A failed request replaces the panel with a retry hint. Failure to load
+  the selectors or heatmap clears both summary plots and hides the baseline
+  picker until a new selection succeeds.
 - `/waterfall` embeds the channel frequencies and per-scan UTC times in
   `.wf-layout`. `msdata.waterfall_layout` reads the existing MS structure
   via `CommonStoreArgs` and the open dataset's encoding. This depends on the
@@ -817,12 +828,16 @@ JSON `/flag` needs: field, spw, scan, p, q, product, gtable, flagversion) and
   Switching with nothing pending does not change a carried, already applied
   selection's action. `u` and `U` (Caps Lock) both switch.
 - **After apply or undo** the waterfall re-fetches in place (`api.reload`),
-  keeping zoom and colours; an undo of another baseline only reports.
+  keeping zoom and colours. It discards the old pixels and request signature
+  immediately so a zoom or reset interrupting that read still gets fresh
+  flags. Editing resumes once the read succeeds. If it fails, Reset view
+  retries. An undo of another baseline only reports.
 - **Carrying.** A pending selection is module state in `flagtool.mjs`, carried
   to the next panel of the same (field, spw, scan) and shown pending there
   (with a fresh count); it is kept after an apply, so arrow, Enter, arrow,
-  Enter flags one patch across baselines. Esc or a new gesture discards it;
-  a new scan drops it. While a shape is being drawn the panel has
+  Enter flags one patch across baselines. Esc or a new gesture discards it.
+  Either scan selector drops it immediately, even when the destination fails
+  to load or lacks the baseline. While a shape is being drawn the panel has
   `data-drawing="1"` and `app.js` ignores the arrow keys.
 - **Any flags shown.** Drawing works whatever the flags menu shows ("none"
   is how one sees what to unflag); the status line then says counts and

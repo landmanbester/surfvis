@@ -521,13 +521,22 @@ class ScanRows:
     times: np.ndarray
 
 
+def antenna_ids(ms: str) -> dict[str, int]:
+    """Antenna name to row ID, in the MS ANTENNA table's order."""
+    return _antenna_ids(ms, _layout_stamp(ms))
+
+
 @lru_cache(maxsize=8)
 def _antenna_ids(ms: str, stamp: tuple) -> dict[str, int]:
     import arcae
 
     ant = arcae.table(f"{ms}::ANTENNA")
     try:
-        return {str(n): k for k, n in enumerate(ant.getcol("NAME"))}
+        names = ant.getcol("NAME")
+        ids = {str(n): k for k, n in enumerate(names)}
+        if len(ids) != len(names):
+            raise ValueError("Ambiguous antenna names in the MS ANTENNA table")
+        return ids
     finally:
         ant.close()
 
@@ -596,7 +605,7 @@ def baseline_rows(
         indices), their TIME values in MJD seconds, and whether each row is
         stored reversed.
     """
-    ids = _antenna_ids(ms, _layout_stamp(ms))
+    ids = antenna_ids(ms)
     a, b = ids[name1], ids[name2]
     scan_ = scan_rows(ms, field, spw, scan)
     forward = (scan_.antenna1 == a) & (scan_.antenna2 == b)
@@ -623,7 +632,7 @@ def scope_rows(
     Raises:
         KeyError: if an antenna is not in the MS.
     """
-    ids = _antenna_ids(ms, _layout_stamp(ms))
+    ids = antenna_ids(ms)
     scan_ = scan_rows(ms, field, spw, scan)
     a1, a2 = scan_.antenna1, scan_.antenna2
     if antennas is None:

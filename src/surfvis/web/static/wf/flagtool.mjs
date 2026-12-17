@@ -34,10 +34,9 @@ const BACKUP_POLL_MS = 3000;
 // state, since every panel imports this one module.
 let carried = null; // {scan: "field/spw/scan", vertices, action}
 
-// An overview has no selection tool. Never resurrect a pending edit
-// when the user later opens a single scan from it.
-document.addEventListener("htmx:afterSwap", ({ detail: { target } }) => {
-  if (target.id === "waterfall" && target.querySelector('[name="wf_scan"]')?.value === "all") carried = null;
+// Discard on navigation, even if the destination has no tool or fails to load.
+document.addEventListener("wf:discard", () => {
+  carried = null;
 });
 
 const scanKey = (ctx) => `${ctx.field}/${ctx.spw}/${ctx.scan}`;
@@ -76,6 +75,7 @@ export function attach(root, api) {
   const undoBtn = root.querySelector(".wf-undo");
   const actionBtns = [...root.querySelectorAll(".wf-action button")];
   const status = root.querySelector(".wf-flagstatus");
+  const bar = root.querySelector(".wf-flagbar");
   const life = api.life;
 
   let spans = null; // the pending selection's cells
@@ -314,7 +314,7 @@ export function attach(root, api) {
   canvas.addEventListener(
     "pointerdown",
     (e) => {
-      if (disabled || busy || !ours(e) || !api.inPlot(e.offsetX, e.offsetY)) return;
+      if (bar.inert || disabled || busy || !ours(e) || !api.inPlot(e.offsetX, e.offsetY)) return;
       e.preventDefault();
       // preventDefault keeps focus where it was; a focused control would
       // swallow Enter, Esc and Ctrl-Z, so the canvas press takes it away.
@@ -360,7 +360,7 @@ export function attach(root, api) {
   document.addEventListener(
     "keydown",
     (e) => {
-      if (!root.isConnected || root.closest("#waterfall.loading") || e.target.closest("input, select, textarea, button")) return;
+      if (bar.inert || !root.isConnected || root.closest("#waterfall.loading") || e.target.closest("input, select, textarea, button")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
         if (e.repeat || sel.mode === "drawing" || sel.mode === "dragging") return;
         e.preventDefault();

@@ -300,6 +300,13 @@ def create_app(
         edits, mask = flagging.stale_cells(ms_path, field, spw, scan, store.cell_times(field, spw, scan), names)
         return edits, mask
 
+    def _stale_note(edits: int, *, combined: bool, advice: str) -> str:
+        if not edits:
+            return ""
+        scope = "" if combined else " in this scan"
+        note = f"χ² predates {edits:,} manual edit{'s' if edits != 1 else ''}{scope}. Marked cells are stale."
+        return f"{note} {advice}" if advice else note
+
     def _stale(field: int, spw: int, scan: Scan) -> dict:
         """What the heatmap shows about stale cells and recomputing them."""
         if scan == "all":
@@ -309,6 +316,8 @@ def create_app(
             positions = {name: i for i, name in enumerate(store.names(field, spw, scan))}
             stale_pairs: set[tuple[int, int]] = set()
             stale_scans = []
+            eligible = []
+            rerun = []
             edits = recomputed = 0
             for number in numbers:
                 count, mask = _stale_mask(field, spw, number)
@@ -317,23 +326,34 @@ def create_app(
                     continue
                 edits += count
                 stale_scans.append(number)
+                if flagger is not None and store.recomputable(field, spw, number) is None:
+                    eligible.append(str(number))
+                else:
+                    rerun.append(str(number))
                 ids = [positions[name] for name in store.names(field, spw, number)]
                 for i, j in zip(*np.nonzero(np.triu(mask)), strict=True):
                     p, q = ids[i], ids[j]
                     stale_pairs.add((min(p, q), max(p, q)))
+            advice = []
+            if eligible:
+                advice.append(f"Select a scan to recompute ({', '.join(eligible)}).")
+            if rerun:
+                advice.append(f"For scan{'s' if len(rerun) != 1 else ''} {', '.join(rerun)}, re-run chi2.")
             return {
+                "note": _stale_note(edits, combined=True, advice=" ".join(advice)),
                 "edits": edits,
                 "cells": sorted(stale_pairs),
                 "stale_scans": stale_scans,
                 "recomputed": recomputed,
                 "can_recompute": False,
-                "why_not": "Select an individual scan to recompute stale cells.",
+                "why_not": " ".join(advice) or "Recompute works on individual scans.",
             }
         edits, mask = _stale_mask(field, spw, scan)
         attrs = store.attrs(field, spw, scan)
         reason = store.recomputable(field, spw, scan) if flagger is not None else "Recomputing needs --allow-flagging"
         cells = [[int(p), int(q)] for p, q in zip(*np.nonzero(np.triu(mask)), strict=True)]
         return {
+            "note": _stale_note(edits, combined=False, advice="To update them, re-run chi2." if reason else ""),
             "edits": edits,
             "cells": cells,
             "recomputed": int(attrs.get("recomputed_cells", 0)),

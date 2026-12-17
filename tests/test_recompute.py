@@ -60,6 +60,22 @@ def test_recomputed_cells_are_what_chi2_wrote(fixture, request):
 
 
 @needs_web
+@pytest.mark.parametrize("fixture", ["chi2_zarr", "chi2_corrected"])
+def test_recompute_resolves_group_indices_in_ms_order(fixture: str, request: pytest.FixtureRequest) -> None:
+    from surfvis.web import recompute
+
+    made = request.getfixturevalue(fixture)
+    chi2, counts, attrs, products = _zarr_cells(made["zarr"], 0, 0, 1)
+    order = [7, 3, 1, 5]
+    names = [attrs["antenna_names"][i] for i in order]
+    pairs = _all_pairs(len(order))
+    p, q = zip(*[(order[i], order[j]) for i, j in pairs], strict=True)
+    actual, n = recompute.cells(made["ms"]["path"], dict(attrs, antenna_names=names), products, 0, 0, 1, pairs)
+    np.testing.assert_array_equal(n, counts[:, p, q])
+    np.testing.assert_allclose(actual, chi2[:, p, q], rtol=1e-9, atol=1e-12)
+
+
+@needs_web
 def test_weights_sigma_and_reversed_rows_follow_chi2(tiny_ms, tmp_path):
     """Random weights, SIGMA_SPECTRUM as the weight column, a baseline stored the other way round, scattered flags."""
     from casacore.tables import makearrcoldesc, maketabdesc, table
@@ -216,6 +232,16 @@ def test_recompute_refusals(served, chi2_zarr):
     html = readonly.get("/heatmap?field=0&spw=0&scan=1&c=XX").text
     assert re.search(r'id="recompute"[^>]*\shidden', html) and "re-run chi2" in html
 
+    def check_advice(server: TestClient, expected: str) -> None:
+        query = "?field=0&spw=0&scan=all"
+        note = server.get("/stale" + query).json()["note"]
+        assert note in server.get("/heatmap" + query + "&c=XX").text
+        assert expected in note
+        assert ("Select a scan" in note) == ("Select a scan" in expected)
+
+    check_advice(readonly, "For scan 1, re-run chi2.")
+    check_advice(client, "Select a scan to recompute (1).")
+
     # An output that does not say how chi2 formed the residual cannot be recomputed.
     root = zarr_.open_group(str(zarr), mode="r+")
     del root["field0/spw0/scan1"].attrs["wcol"]
@@ -225,6 +251,9 @@ def test_recompute_refusals(served, chi2_zarr):
     _open_group.cache_clear()
     assert client.post("/recompute", json=where).status_code == 409
     assert "re-run chi2" in client.get("/heatmap?field=0&spw=0&scan=1&c=XX").text
+    check_advice(client, "For scan 1, re-run chi2.")
+    assert client.post("/flag", json={**body, "scan": 2}).status_code == 200
+    check_advice(client, "Select a scan to recompute (2). For scan 1, re-run chi2.")
 
 
 @needs_web
@@ -322,26 +351,24 @@ def test_single_scan_edit_and_recompute_update_all_scans(served: dict) -> None:
 
 
 @needs_web
-def test_drill_down_uses_displayed_scans_antenna_order(served: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_drill_down_uses_displayed_scans_antenna_order(served: dict) -> None:
     """A summary index must never reach the edit tool as a different antenna."""
     import html
 
-    import xarray as xr
+    import zarr
 
-    from surfvis.web.store import Chi2Store
+    from surfvis.web.store import _open_group
 
-    original = Chi2Store.group
-
-    def reordered(store: Chi2Store, field: int, spw: int, scan: int) -> xr.Dataset:
-        group = original(store, field, spw, scan)
-        if scan != 2:
-            return group
-        # The second scan omits antenna 0 and lists the rest backwards.
-        indices = list(range(7, 0, -1))
-        names = [group.attrs["antenna_names"][i] for i in indices]
-        return group.isel(antenna1=indices, antenna2=indices).assign_attrs(antenna_names=names)
-
-    monkeypatch.setattr(Chi2Store, "group", reordered)
+    # Rewrite only the disposable copy. Scan 2 omits antenna 0 and
+    # lists the rest backwards, including in its persisted arrays.
+    path = str(served["zarr"])
+    group = _open_group(path, 0, 0, 2)
+    indices = list(range(7, 0, -1))
+    names = [group.attrs["antenna_names"][i] for i in indices]
+    reordered = group.isel(antenna1=indices, antenna2=indices).load().assign_attrs(antenna_names=names)
+    reordered.to_zarr(path, group="field0/spw0/scan2", mode="w", consolidated=False)
+    zarr.consolidate_metadata(path)
+    _open_group.cache_clear()
     client = served["client"]
     url = "/waterfall?field=0&spw=0&scan=all&c=XX&wf_scan=2&q=3"
     panel = client.get(url + "&p=1").text
@@ -351,3 +378,10 @@ def test_drill_down_uses_displayed_scans_antenna_order(served: dict, monkeypatch
     assert client.get("/stale?field=0&spw=0&scan=all").json()["cells"] == [[1, 3]]
     missing = client.get(url + "&p=0").text
     assert "No baseline" in missing and "data-flag" not in missing
+    assert client.post("/recompute", json={"field": 0, "spw": 0, "scan": 2}).status_code == 200
+    assert _wait_for_job(client)["state"] == "done"
+    chi2, counts, _, _ = _zarr_cells(path, 0, 0, 2)
+    for actual, original in ((chi2, reordered.chi2), (counts, reordered.counts)):
+        expected = original.values.copy()
+        expected[:, 6, 4] = expected[:, 4, 6] = 0
+        np.testing.assert_array_equal(actual, expected)

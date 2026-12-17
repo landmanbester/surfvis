@@ -32,6 +32,7 @@ export async function mount(root) {
   const layers = [];
   const progress = root.querySelector(".wf-progress");
   const errors = root.querySelector(".wf-errors");
+  const flagbar = root.querySelector(".wf-flagbar");
   const overview = Boolean(progress);
   const flags = root.querySelector(".wf-flags");
   const lock = root.querySelector(".wf-lock");
@@ -276,15 +277,22 @@ export async function mount(root) {
     const { signal } = controller;
     const jobs = visibleBands(bands, req, reference);
     for (const band of bands) {
-      if (band.end <= req.t0 || band.start >= req.t1) {
+      // Invalidate the pixels AND the signature before starting a post-edit
+      // read. A pan or reset may cancel that read and return to this window.
+      if (force || band.end <= req.t0 || band.start >= req.t1) {
         band.block = band.image = band.params = band.error = null;
       }
+    }
+    if (force) {
+      if (flagbar) flagbar.inert = true;
+      readout.textContent = help;
+      draw();
     }
     if (ready && !overview) plot.classList.add("refining");
     for (const { band, params } of jobs) {
       if (signal.aborted || !root.isConnected) return;
       const signature = JSON.stringify(params);
-      if (!force && signature === band.params) continue;
+      if (signature === band.params) continue;
       report(jobs, band);
       try {
         const block = await fetchBlock(band, params, signal);
@@ -302,13 +310,20 @@ export async function mount(root) {
         band.error = null;
         band.params = signature;
         repaint(band);
+        if (!overview) {
+          if (flagbar) flagbar.inert = false;
+          errors.hidden = true;
+        }
       } catch (err) {
         if (signal.aborted) return;
         if (!overview) {
           lastRequest = null;
           plot.classList.remove("refining", "loading");
           readout.textContent = err.message;
-          if (force) throw err;
+          if (ready && !band.block) {
+            errors.textContent = "Could not refresh the flags. Click Reset view to retry. " + err.message;
+            errors.hidden = false;
+          }
           if (!ready) {
             const p = document.createElement("p");
             p.className = "problems";

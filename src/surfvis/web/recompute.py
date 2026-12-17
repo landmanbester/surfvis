@@ -44,7 +44,7 @@ def cells(
         field: FIELD_ID.
         spw: DATA_DESC_ID.
         scan: SCAN_NUMBER.
-        pairs: Antenna index pairs ``(p, q)``, ``p != q``, each unordered.
+        pairs: Zarr group antenna index pairs ``(p, q)``, ``p != q``, each unordered.
         progress: Called with (rows done, rows in total) after each chunk.
 
     Returns:
@@ -64,7 +64,14 @@ def cells(
     rcol, wcol, fcol = str(attrs["rcol"]), str(attrs["wcol"]), str(attrs["fcol"])
     mcol, gtable = str(attrs.get("mcol", "") or ""), str(attrs.get("gtable", "") or "")
     labels = [str(c) for c in attrs["corr_labels"]]
-    names = [str(n) for n in attrs["antenna_names"]]
+    # A group may reorder or omit antennas. Match rows and index gains in
+    # MS order, keeping the output columns in the requested pair order.
+    group_names = [str(n) for n in attrs["antenna_names"]]
+    if len(set(group_names)) != len(group_names):
+        raise ValueError("Ambiguous antenna names in the chi2 output")
+    ids = msdata.antenna_ids(ms)
+    pairs = [(ids[group_names[p]], ids[group_names[q]]) for p, q in pairs]
+    names = list(ids)
     nant = len(names)
 
     scan_ = msdata.scan_rows(ms, field, spw, scan)
