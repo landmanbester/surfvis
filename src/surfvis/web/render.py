@@ -106,7 +106,8 @@ def histogram_png(values: np.ndarray, norm, title: str = "") -> bytes:
 
     if finite.size:
         if log:
-            bins = np.logspace(np.log10(norm.vmin), np.log10(norm.vmax), 36)
+            # Keep both extrema exactly. A log10 round trip can drop the worst baseline.
+            bins = np.geomspace(norm.vmin, norm.vmax, 36)
             ax.set_xscale("log")
         else:
             bins = 36

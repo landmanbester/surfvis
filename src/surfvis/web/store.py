@@ -4,12 +4,15 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import xarray as xr
 import zarr
 
 from surfvis.web.profiling import timed
+
+Scan = int | Literal["all"]
 
 
 @dataclass(frozen=True)
@@ -18,7 +21,7 @@ class Selection:
 
     field: int
     spw: int
-    scan: int
+    scan: Scan
     product: str
 
 
@@ -30,6 +33,9 @@ class Chi2Store:
         if not self.path.exists():
             raise FileNotFoundError(f"No chi-squared dataset at {self.path}")
         self._scans = _discover_scans(self.path)
+        # The histogram, panel and every visible waterfall band can reuse
+        # a combined matrix. Never cache a visibility or FLAG here.
+        self._combined = lru_cache(maxsize=8)(self._combine)
         if not self._scans:
             raise ValueError(f"{self.path} contains no field*/spw*/scan* groups")
 
@@ -53,25 +59,53 @@ class Chi2Store:
         return _open_group(str(self.path), field, spw, scan)
 
     def matrix(self, sel: Selection) -> "Matrix":
-        """The antenna-by-antenna chi-squared/dof matrix of one scan and product."""
-        ds = self.group(sel.field, sel.spw, sel.scan)
-        hit = np.where(ds["product"].values.astype(str) == sel.product)[0]
-        if hit.size == 0:
-            raise KeyError(f"No product {sel.product!r}; have {list(ds['product'].values)}")
-        chi2, counts = _scan_totals(ds, int(hit[0]))
+        """The antenna-by-antenna chi-squared/dof matrix of a selection."""
+        if sel.scan == "all":
+            return self._combined(sel)
+        return self._combine(sel)
 
-        with np.errstate(invalid="ignore", divide="ignore"):
-            chi2_dof = np.where(counts > 0, chi2 / np.where(counts > 0, counts, 1), np.nan)
+    def names(self, field: int, spw: int, scan: Scan) -> list[str]:
+        """Grid order, preserving the first appearance of each antenna."""
+        if scan == "all":
+            groups = (self.group(field, spw, n) for n in self.scan_numbers(field, spw))
+            return list(dict.fromkeys(name for ds in groups for name in ds.attrs["antenna_names"]))
+        return list(self.group(field, spw, scan).attrs["antenna_names"])
 
+    def _combine(self, sel: Selection) -> "Matrix":
+        """Pool raw totals by antenna name. A flagged scan adds no weight."""
+        scans = self.scan_numbers(sel.field, sel.spw) if sel.scan == "all" else [sel.scan]
+        if not scans:
+            raise KeyError("No scans for this field and spectral window")
+        names = self.names(sel.field, sel.spw, sel.scan)
+        positions = {name: i for i, name in enumerate(names)}
+        chi2 = np.zeros((len(names), len(names)), dtype=float)
+        counts = np.zeros_like(chi2)
+        autos: list[bool | None] = []
+        for scan in scans:
+            ds = self.group(sel.field, sel.spw, scan)
+            hit = np.where(ds["product"].values.astype(str) == sel.product)[0]
+            if not hit.size:
+                raise KeyError(f"No product {sel.product!r} in scan {scan}")
+            values, weights = _scan_totals(ds, int(hit[0]))
+            ids = [positions[name] for name in ds.attrs["antenna_names"]]
+            ix = np.ix_(ids, ids)
+            chi2[ix] += np.where(weights > 0, values, 0)
+            counts[ix] += np.where(weights > 0, weights, 0)
+            autos.append(_autos(ds.attrs.get("autocorrelations")))
+
+        chi2_dof = np.full_like(chi2, np.nan)
+        np.divide(chi2, counts, out=chi2_dof, where=counts > 0)
+        # chi2 writes the same recipe to every group in a store.
+        has_autos = True if any(autos) else (None if None in autos else False)
         return Matrix(
             selection=sel,
             chi2_dof=chi2_dof,
-            antenna_names=list(ds.attrs["antenna_names"]),
+            antenna_names=names,
             ms=str(ds.attrs["ms"]),
             rcol=str(ds.attrs["rcol"]),
             mcol=str(ds.attrs.get("mcol", "")),
             gtable=str(ds.attrs.get("gtable", "")),
-            autos=_autos(ds.attrs.get("autocorrelations")),
+            autos=has_autos,
         )
 
     def attrs(self, field: int, spw: int, scan: int) -> dict:
@@ -160,9 +194,21 @@ class Chi2Store:
             group.attrs["recomputed_ms"] = os.path.abspath(ms)
         zarr.consolidate_metadata(str(self.path))
         _open_group.cache_clear()
+        # A concurrent reader of the previous totals may still finish.
+        # Give new requests a fresh cache that reader cannot populate.
+        self._combined = lru_cache(maxsize=8)(self._combine)
 
-    def products(self, field: int, spw: int, scan: int) -> list[str]:
+    def products(self, field: int, spw: int, scan: Scan) -> list[str]:
         """The products (``XX``, ``I``, ...) a scan has."""
+        if scan == "all":
+            numbers = self.scan_numbers(field, spw)
+            if not numbers:
+                return []
+            products = self.products(field, spw, numbers[0])
+            for n in numbers[1:]:
+                available = self.products(field, spw, n)
+                products = [product for product in products if product in available]
+            return products
         ds = self.group(field, spw, scan)
         if "product" not in ds.coords:
             raise ValueError(f"{self.path} predates products (has no 'product' axis); rerun surfvis chi2")
@@ -190,7 +236,7 @@ def _scan_totals(ds: xr.Dataset, k: int) -> tuple[np.ndarray, np.ndarray]:
 
 @dataclass(frozen=True)
 class Matrix:
-    """One scan's chi-squared/dof matrix for one product, plus the context to plot it."""
+    """A chi-squared/dof matrix for one product, plus the context to plot it."""
 
     selection: Selection
     chi2_dof: np.ndarray

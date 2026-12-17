@@ -36,3 +36,9 @@ test("provenance and progress", () => {
   assert.equal(jobText({ state: "failed", error: "OSError: x" }), "Recompute failed: OSError: x");
   assert.equal(jobText({ state: "idle" }), "");
 });
+
+test("the combined view directs recomputation to the affected scans", () => {
+  const combined = stale({ stale_scans: [3, 17], can_recompute: false });
+  assert.match(staleNote(combined), /3, 17/);
+  assert.equal(recomputeLabel(combined), "");
+});

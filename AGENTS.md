@@ -91,8 +91,11 @@ stack, `[web]` the browser. The Dockerfile installs `[full,web]`.
 Data flow for the browser: `chi2 --dataout` writes χ² and counts per
 `(product, antenna, antenna)`, summed over the scan, one zarr group per
 `(field, spw, scan)`. `--ntimes`/`--nfreqs` only chunk the work (and the
-per-chunk PNGs). The heatmap shows one scan. The waterfall can also show
-all scans of that field and spw in time order. The overview is read-only.
+per-chunk PNGs). The main scan selector controls the heatmap and histogram.
+For `scan=all`, align by antenna name and sum χ² and counts before dividing.
+The independent waterfall selector (`wf_scan`) can show one scan or all
+scans of that field and spw in time order. Only individual scans are editable.
+Resolve flag indices in the displayed scan’s antenna order.
 Each block belongs to one scan, with local slots and its own gains. The
 heatmap warms the MS index and the waterfall requests visibilities on demand. The waterfall's model / gain table / flag
 version / product controls recompute the waterfall only; they default to how

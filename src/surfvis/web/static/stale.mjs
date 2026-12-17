@@ -19,6 +19,9 @@ const plural = (n, word) => `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" 
 // The header's note, or "" when nothing is stale.
 export function staleNote(stale) {
   if (!stale || !stale.edits) return "";
+  if (stale.stale_scans) {
+    return `χ² predates ${plural(stale.edits, "manual edit")}. Marked cells are stale. Select a scan to recompute (${stale.stale_scans.join(", ")}).`;
+  }
   const why = stale.can_recompute ? "" : " (re-run chi2)";
   return `χ² predates ${plural(stale.edits, "manual edit")} in this scan; marked cells are stale${why}`;
 }

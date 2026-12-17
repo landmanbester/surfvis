@@ -1,12 +1,13 @@
 <div class="panel"{% if auto %} data-auto="1"{% endif %}>
+  {% set summary = "all " ~ (scans|length) ~ " scans" if base.scan == "all" else "scan " ~ base.scan %}
   <div class="panel-head">
     {% if auto %}
     <h2>{{ name1 }} auto-correlation</h2>
-    <p class="meta">scan {{ base.scan }} &middot; no &chi;<sup>2</sup>: chi2 skips auto-correlations</p>
+    <p class="meta">{{ summary }} &middot; no &chi;<sup>2</sup>: chi2 skips auto-correlations</p>
     {% else %}
     <h2>{{ name1 }} &times; {{ name2 }}</h2>
     <p class="meta">
-      &chi;<sup>2</sup>/dof {{ "%.2f"|format(value) }} over scan {{ base.scan }}
+      &chi;<sup>2</sup>/dof {{ "%.2f"|format(value) }} over {{ summary }}
     </p>
     {% endif %}
   </div>
@@ -16,11 +17,13 @@
     {% for key, value in base.items() %}
     <input type="hidden" name="{{ key }}" value="{{ value }}">
     {% endfor %}
-    {% if scan_count > 1 %}
+    {% if scans|length > 1 %}
     <label>Waterfall
-      <select name="overview"{% if overview %} class="keep"{% endif %}>
-        <option value="false"{% if not overview %} selected{% endif %}>Scan {{ base.scan }}</option>
-        <option value="true"{% if overview %} selected{% endif %}>All {{ scan_count }} scans</option>
+      <select name="wf_scan"{% if wf_scan != base.scan %} class="keep"{% endif %}>
+        <option value="all"{% if overview %} selected{% endif %}>All {{ scans|length }} scans</option>
+        {% for number in scans %}
+        <option value="{{ number }}"{% if wf_scan == number %} selected{% endif %}>Scan {{ number }}</option>
+        {% endfor %}
       </select>
     </label>
     {% endif %}

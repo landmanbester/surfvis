@@ -3,8 +3,8 @@ type: reference
 title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
-timestamp: 2026-12-15
-last_verified_commit: 6c18742
+timestamp: 2026-12-17
+last_verified_commit: 55481a6
 ---
 
 # Chi-squared browser
@@ -50,7 +50,15 @@ chi2.zarr/field{F}/spw{S}/scan{N}
                       serve's first recompute, absent until then (created stands in)
 ```
 
-The heatmap shows one scan. The waterfall can show all scans in the same field and spw. `--ntimes` and
+The upper scan menu controls both the grid and histogram. For `scan=all`,
+`Chi2Store` offers the common products, aligns each scan by antenna name
+and sums χ² and counts separately before division. Zero-count scans add
+no weight. A pair without any valid samples stays blank. The last eight
+combined matrices are cached per store and replaced after `write_cells`.
+Stale markers are the union of affected baselines by name. The note lists
+the scans to select individually for recomputation.
+
+`--ntimes` and
 `--nfreqs` chunk the work in `chi2` (and its per-chunk PNGs), not the data
 product: stores used to keep every `(time bin, freq bin)` chunk, with bin
 bounds to outline the clicked chunk on the waterfall. That made the heatmap
@@ -132,7 +140,7 @@ Verified against the `0.4.0a*` line pinned in `pyproject.toml` (see
 
 ## Waterfall controls: product, model, gains, flag version
 
-The waterfall panel carries six controls: product, column, model, gain table,
+The waterfall panel has controls for scan, product, column, model, gain table,
 flag version, quantity. They recompute **the waterfall only**. The heatmap is
 what `chi2` measured, so the controls default to how it was formed (the zarr's
 `rcol`/`mcol`/`gtable` attrs and the selected product), and the panel shows a
@@ -295,9 +303,8 @@ Three layers, because the slow part is not always an htmx request:
   navigation, the browser disposes of the previous edit tool and disables
   the old grid until the new heatmap settles. The selector form's `load`
   trigger loads the heatmap once.
-- The scan select re-renders the selectors (`/scans`) like field and spw:
-  each scan has its own time and frequency bins. Bin, product and scale are
-  kept where the new scan has them.
+- Changing field, spw or scan re-renders the selectors (`/scans`) and resets
+  the waterfall to follow the summary. Product and scale are kept when available.
 
 Static URLs carry `?v=<digest of the static files>`. `StaticFiles` sends no
 `Cache-Control`, so browsers cached the stylesheet heuristically and served
@@ -667,7 +674,8 @@ baseline: 0.03 s warm, 0.23 s cold, plus 0.01 s to open the table (com08).
 Default is **log**. chi-squared/dof spans orders of magnitude, and on a linear
 scale one bad baseline renders every other cell black — which defeats the point
 of looking at the grid. The same applies to the histogram: linear bins collapse
-the bulk into a single bar, so log bins follow the log norm. `robust` (2nd-98th
+the bulk into a single bar, so log bins follow the log norm. `geomspace`
+keeps both extrema exactly, including the highest outlier. `robust` (2nd-98th
 percentile) and `full` remain available; note that `robust` is degenerate when
 there are few antenna pairs, since the 98th percentile lands inside the
 outliers.
@@ -714,7 +722,9 @@ and calls `mount(root)`.
 
 The two antenna menus use the same cell click as keyboard navigation. Expand
 hides the grid and histogram, leaving their controls and selection active.
-The waterfall menu switches between the heatmap scan and `overview=true`.
+The waterfall menu submits `wf_scan`, a scan number or `all`. It defaults to
+the top `scan` selection and persists across baselines until that selection
+changes. Older `overview=true` requests still open the overview.
 The overview covers `Chi2Store.scan_numbers(field, spw)` in actual start-time
 order. Missing partitions are listed. A scan matching multiple partitions
 is ambiguous and rejected.
@@ -753,8 +763,10 @@ is ambiguous and rejected.
   rest the widget requests visible blocks at screen resolution. A new batch
   or panel aborts the old fetch and drops queued reads. An MS read already
   running in a server thread can still finish.
-- Clicking a band selects its scan and follows the same baseline into the
-  single-scan view. The overview omits `data-flag`, drops pending selections
+- Clicking a band changes only the waterfall. The heatmap and histogram
+  retain their original scope. A single-scan waterfall resolves flag indices
+  by antenna name in the displayed scan, including when the summary uses a
+  different order. The overview omits `data-flag`, drops pending selections
   and never attaches the selection tool. All edits stay within a single scan.
 
 ### Selection on the canvas

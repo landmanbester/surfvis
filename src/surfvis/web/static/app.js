@@ -87,6 +87,9 @@ document.body.addEventListener("htmx:beforeRequest", (e) => {
   target.classList.add("loading");
   if (target !== heatmap && target.id !== "selectors") return;
   navigation = xhr;
+  // A new summary scope resets the waterfall. Keep a local drill-down
+  // across baseline, product and colour-scale changes.
+  if (target.id === "selectors") delete carry.params.wf_scan;
   heatmap.inert = picker.inert = true;
   if (!selected) return;
   htmx.trigger(waterfall, "htmx:abort");
@@ -160,19 +163,13 @@ document.body.addEventListener("htmx:afterSettle", (e) => {
   }
 });
 
-// Drill down through the selectors so the heatmap and any future edit
-// agree on the scan. htmx:afterSettle follows the baseline by name.
+// Drill down in the lower panel without moving the heatmap or histogram.
 document.addEventListener("wf:open-scan", (event) => {
   if (navigation || waterfall.classList.contains("loading")) return;
-  const selector = document.querySelector('#selectors [name="scan"]');
-  const scan = String(event.detail);
-  if (![...selector.options].some((o) => o.value === scan)) return;
-  delete carry.params.overview;
-  if (scan === String(gridData()?.where.scan)) cellFor(selected)?.click();
-  else {
-    selector.value = scan;
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
-  }
+  const selector = waterfall.querySelector('select[name="wf_scan"]');
+  if (!selector || !waterfall.contains(event.target)) return;
+  selector.value = String(event.detail);
+  if (selector.value) selector.dispatchEvent(new Event("change", { bubbles: true }));
 });
 
 // Cells whose chi-squared predates manual edits get a marker, and the header
@@ -426,7 +423,10 @@ function pageName() {
     const el = document.querySelector(`#selectors select[name="${name}"]`);
     return el ? el.selectedOptions[0]?.textContent.trim() : "";
   };
-  const parts = ["surfvis", pick("field"), document.querySelector(".wf-overview") ? "all-scans" : `scan${pick("scan")}`, pick("c")];
+  const scan = document.querySelector('#selectors [name="scan"]').value;
+  const shown = waterfall.querySelector('[name="wf_scan"]')?.value;
+  const parts = ["surfvis", pick("field"), scan === "all" ? "all-scans" : `scan${scan}`, pick("c")];
+  if (shown && shown !== scan) parts.push(`waterfall-${shown}`);
   if (selected && document.querySelector("#waterfall .panel")) {
     parts.push(selected[0] === selected[1] ? `${selected[0]}-auto` : `${selected[0]}-${selected[1]}`);
   }

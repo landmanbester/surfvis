@@ -23,7 +23,11 @@
   <label>scan
     <select name="scan"
             hx-get="/scans" hx-target="#selectors" hx-include="closest form" hx-swap="innerHTML">
-      {% for value in store.scan_numbers(field, spw) %}
+      {% set scans = store.scan_numbers(field, spw) %}
+      {% if scans|length > 1 %}
+      <option value="all" {% if scan == "all" %}selected{% endif %}>All {{ scans|length }} scans</option>
+      {% endif %}
+      {% for value in scans %}
       <option value="{{ value }}" {% if value == scan %}selected{% endif %}>{{ value }}</option>
       {% endfor %}
     </select>

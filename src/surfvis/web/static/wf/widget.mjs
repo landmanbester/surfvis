@@ -37,12 +37,13 @@ export async function mount(root) {
   const lock = root.querySelector(".wf-lock");
   const axis = root.querySelector(".wf-axis");
   const query = new URL(root.dataset.src, location.href).searchParams;
-  const reference = Number(query.get("scan"));
   const meta = JSON.parse(root.querySelector(".wf-layout").textContent);
   const bands = layoutBands(meta.bands);
+  const summary = query.get("scan");
+  const reference = summary === "all" ? null : Number(summary);
   const view = new View(bands.at(-1).end, meta.freqs.length);
   const field = [query.get("field"), query.get("spw")].join("/");
-  const key = [field, overview ? "all" : reference, view.ntime, view.nchan].join("/");
+  const key = [field, overview ? "all" : bands[0].scan, view.ntime, view.nchan].join("/");
   if (windows.has(key)) view.win = { ...windows.get(key) };
   const scaleKey = field + "/" + query.get("quantity");
   if (locked?.key !== scaleKey) locked = null;
@@ -78,7 +79,7 @@ export async function mount(root) {
 
   async function fetchBlock(band, params, signal) {
     const args = new URLSearchParams(params);
-    if (overview) args.set("band", band.scan);
+    if (overview || band.scan !== reference) args.set("band", band.scan);
     const res = await fetch(root.dataset.src + "&" + args, { signal });
     if (!res.ok) {
       let detail = "HTTP " + res.status;

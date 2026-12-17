@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from surfvis.utils import gains as gains_mod
 from surfvis.web import flagging, msdata, planes, profiling, recompute, render
 from surfvis.web.flagging import BackupPendingError, Flagger, MSLockedError, StaleUndoError
-from surfvis.web.store import Chi2Store, Selection
+from surfvis.web.store import Chi2Store, Scan, Selection
 
 HERE = Path(__file__).parent
 
@@ -173,6 +173,8 @@ def create_app(
 
     def _selectors(request, field, spw, scan, c="", scale="log"):
         corrs = store.products(field, spw, scan)
+        if not corrs:
+            raise HTTPException(status_code=400, detail="No product is available in every scan")
         return {
             "store": store,
             "field_names": msdata.field_names(ms_path),
@@ -199,7 +201,7 @@ def create_app(
         request: Request,
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int | None = Query(None),
+        scan: Scan | None = Query(None),
         c: str = Query(""),
         scale: str = Query("log"),
     ):
@@ -210,7 +212,7 @@ def create_app(
         if spw not in spws:
             spw = spws[0]
         numbers = store.scan_numbers(field, spw)
-        if scan not in numbers:
+        if scan not in numbers and not (scan == "all" and len(numbers) > 1):
             scan = numbers[0]
         return templates.TemplateResponse(request, "_selectors.html", _selectors(request, field, spw, scan, c, scale))
 
@@ -220,13 +222,13 @@ def create_app(
         request: Request,
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         scale: str = Query("log"),
     ):
         matrix = _matrix(field, spw, scan, c)
         if warm:
-            msdata.warm(ms_path, field, spw, scan)
+            msdata.warm(ms_path, field, spw, store.scan_numbers(field, spw)[0] if scan == "all" else scan)
 
         try:
             norm, vmin, vmax = render.make_norm(matrix.chi2_dof, scale)
@@ -256,6 +258,7 @@ def create_app(
                 "vmax": vmax,
                 "scale": scale,
                 "nvalid": matrix.nbaselines,
+                "scan_count": len(store.scan_numbers(field, spw)),
                 "worst": float(np.nanmax(matrix.chi2_dof)) if finite.size else float("nan"),
                 "median": float(np.median(finite)) if finite.size else float("nan"),
                 "query": urlencode({"field": field, "spw": spw, "scan": scan, "c": c}),
@@ -273,7 +276,7 @@ def create_app(
     def histogram_png(
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         scale: str = Query("log"),
     ):
@@ -288,12 +291,39 @@ def create_app(
 
     def _stale_mask(field: int, spw: int, scan: int) -> tuple[int, np.ndarray]:
         """Edits making cells of a scan stale, and the cells (``flagging.stale_cells``)."""
-        names = list(store.group(field, spw, scan).attrs["antenna_names"])
+        names = store.names(field, spw, scan)
         edits, mask = flagging.stale_cells(ms_path, field, spw, scan, store.cell_times(field, spw, scan), names)
         return edits, mask
 
-    def _stale(field: int, spw: int, scan: int) -> dict:
+    def _stale(field: int, spw: int, scan: Scan) -> dict:
         """What the heatmap shows about stale cells and recomputing them."""
+        if scan == "all":
+            numbers = store.scan_numbers(field, spw)
+            if not numbers:
+                raise KeyError("No scans for this field and spectral window")
+            positions = {name: i for i, name in enumerate(store.names(field, spw, scan))}
+            stale_pairs: set[tuple[int, int]] = set()
+            stale_scans = []
+            edits = recomputed = 0
+            for number in numbers:
+                count, mask = _stale_mask(field, spw, number)
+                recomputed += int(store.attrs(field, spw, number).get("recomputed_cells", 0))
+                if not count:
+                    continue
+                edits += count
+                stale_scans.append(number)
+                ids = [positions[name] for name in store.names(field, spw, number)]
+                for i, j in zip(*np.nonzero(np.triu(mask)), strict=True):
+                    p, q = ids[i], ids[j]
+                    stale_pairs.add((min(p, q), max(p, q)))
+            return {
+                "edits": edits,
+                "cells": sorted(stale_pairs),
+                "stale_scans": stale_scans,
+                "recomputed": recomputed,
+                "can_recompute": False,
+                "why_not": "Select an individual scan to recompute stale cells.",
+            }
         edits, mask = _stale_mask(field, spw, scan)
         attrs = store.attrs(field, spw, scan)
         reason = store.recomputable(field, spw, scan) if flagger is not None else "Recomputing needs --allow-flagging"
@@ -345,7 +375,7 @@ def create_app(
         request: Request,
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         p: int = Query(..., ge=0),
         q: int = Query(..., ge=0),
@@ -356,8 +386,9 @@ def create_app(
         flagversion: str = Query(""),
         quantity: str = Query("amp"),
         overview: bool = Query(False),
+        wf_scan: Scan | None = Query(None),
     ) -> HTMLResponse:
-        """Controls and canvas. An overview keeps the heatmap scan as its reference."""
+        """Use the heatmap for names and recipe, and wf_scan for the displayed data and edits."""
         matrix = _matrix(field, spw, scan, c)
         name1, name2 = _baseline(matrix, p, q)
         auto = name1 == name2
@@ -365,9 +396,24 @@ def create_app(
         base = {"field": field, "spw": spw, "scan": scan, "c": c, "p": p, "q": q}
         offered = _gain_tables()
         scans = store.scan_numbers(field, spw)
-        overview = overview and len(scans) > 1
+        # The upper selector owns the matrix. Only the lower selector
+        # changes on drill-down. Accept the original overview URL too.
+        if wf_scan is None:
+            wf_scan = "all" if overview and len(scans) > 1 else scan
+        if wf_scan != "all" and wf_scan not in scans:
+            raise HTTPException(status_code=404, detail=f"No such scan: {wf_scan}")
+        overview = wf_scan == "all"
+        reference = scans[0] if scan == "all" else scan
+        scan = reference if overview else wf_scan
+        # /flag takes indices in this specific scan's group. The summary
+        # may have a different antenna order, or extra antennas.
+        names = store.names(field, spw, scan)
+        present = name1 in names and name2 in names
+        pair = (names.index(name1), names.index(name2)) if present else None
         layout = None
-        if not overview and auto and matrix.autos is None and not _has_auto(field, spw, scan, name1):
+        if not overview and not present:
+            problems = [f"No baseline {name1}–{name2} in scan {scan}"]
+        elif not overview and auto and matrix.autos is None and not _has_auto(field, spw, scan, name1):
             # Older stores lack the auto-correlation attribute.
             problems = [f"{name1} has no auto-correlation in scan {scan} of this Measurement Set"]
         elif not _allowed(settings["gtable"]):
@@ -429,20 +475,23 @@ def create_app(
                 # What a selection drawn on this panel is posted with (see /flag).
                 "overview": overview,
                 "layout": layout,
-                "scan_count": len(scans),
+                "scans": scans,
+                "wf_scan": wf_scan,
                 "flagging": flagger is not None and not overview,
                 # The antennas a selection's scope can widen to, as (index, name).
-                "scope_antennas": list(dict.fromkeys((matrix.antenna_names.index(n), n) for n in (name1, name2))),
+                "scope_antennas": [(i, names[i]) for i in dict.fromkeys(pair or ())],
                 "flag_context": {
                     "field": field,
                     "spw": spw,
                     "scan": scan,
-                    "p": p,
-                    "q": q,
+                    "p": pair[0],
+                    "q": pair[1],
                     "product": settings["product"],
                     "gtable": settings["gtable"],
                     "flagversion": settings["flagversion"],
-                },
+                }
+                if pair and not overview
+                else None,
             },
         )
 
@@ -489,7 +538,7 @@ def create_app(
     def waterfall_bin(
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         p: int = Query(..., ge=0),
         q: int = Query(..., ge=0),
@@ -523,6 +572,8 @@ def create_app(
             if band not in store.scan_numbers(field, spw):
                 raise HTTPException(status_code=404, detail=f"No such scan: {band}")
             scan = band
+        elif scan == "all":
+            raise HTTPException(status_code=400, detail="A waterfall block needs one scan band")
         try:
             wf = msdata.cached_plane(
                 ms_path,
@@ -679,7 +730,7 @@ def create_app(
         return {"undone": edit.id, **edit.summary()}
 
     @app.get("/stale")
-    def stale(field: int = Query(...), spw: int = Query(...), scan: int = Query(...)):
+    def stale(field: int = Query(...), spw: int = Query(...), scan: Scan = Query(...)):
         """Which baselines of a scan have edits newer than its χ², from the audit log."""
         try:
             return _stale(field, spw, scan)

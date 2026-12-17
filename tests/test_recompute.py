@@ -291,3 +291,63 @@ def test_recomputing_one_scan_of_an_older_zarr_leaves_the_others_stale(served):
     assert client.get("/stale?field=0&spw=0&scan=1").json()["cells"] == []
     assert client.get("/stale?field=0&spw=0&scan=2").json()["cells"] == [[0, 2]]
     assert _zarr_cells(zarr, 0, 0, 1)[2]["recomputed_ms"] == served["ms"]
+
+
+@needs_web
+def test_single_scan_edit_and_recompute_update_all_scans(served: dict) -> None:
+    import html
+
+    client = served["client"]
+    query = "?field=0&spw=0&scan=all&c=XX"
+
+    def summary() -> dict:
+        page = client.get("/heatmap" + query).text
+        return json.loads(re.search(r'id="grid-data">(.*?)</script>', page).group(1))
+
+    before = summary()
+    panel = client.get("/waterfall" + query + "&p=1&q=3&wf_scan=2").text
+    ctx = json.loads(html.unescape(re.search(r'data-flag="([^"]*)"', panel).group(1)))
+    assert ctx["scan"] == 2
+    body = {**ctx, "vertices": _rect(0, 11, 0, 31)}
+    assert client.post("/flag", json={**body, "scan": "all"}).status_code == 422
+    assert client.post("/flag", json=body).status_code == 200
+    stale = client.get("/stale?field=0&spw=0&scan=all").json()
+    assert stale["cells"] == [[1, 3]] and stale["stale_scans"] == [2]
+    assert not stale["can_recompute"] and summary()["stale"] == stale
+    assert client.post("/recompute", json={"field": 0, "spw": 0, "scan": 2}).status_code == 200
+    assert _wait_for_job(client)["state"] == "done"
+    after = summary()
+    assert after["stale"]["edits"] == 0 and after["stale"]["recomputed"] == 1
+    assert after["values"][1][3] != before["values"][1][3]
+
+
+@needs_web
+def test_drill_down_uses_displayed_scans_antenna_order(served: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A summary index must never reach the edit tool as a different antenna."""
+    import html
+
+    import xarray as xr
+
+    from surfvis.web.store import Chi2Store
+
+    original = Chi2Store.group
+
+    def reordered(store: Chi2Store, field: int, spw: int, scan: int) -> xr.Dataset:
+        group = original(store, field, spw, scan)
+        if scan != 2:
+            return group
+        # The second scan omits antenna 0 and lists the rest backwards.
+        indices = list(range(7, 0, -1))
+        names = [group.attrs["antenna_names"][i] for i in indices]
+        return group.isel(antenna1=indices, antenna2=indices).assign_attrs(antenna_names=names)
+
+    monkeypatch.setattr(Chi2Store, "group", reordered)
+    client = served["client"]
+    url = "/waterfall?field=0&spw=0&scan=all&c=XX&wf_scan=2&q=3"
+    panel = client.get(url + "&p=1").text
+    ctx = json.loads(html.unescape(re.search(r'data-flag="([^"]*)"', panel).group(1)))
+    assert (ctx["scan"], ctx["p"], ctx["q"]) == (2, 6, 4)
+    assert client.post("/flag", json={**ctx, "vertices": _rect(0, 11, 0, 31)}).status_code == 200
+    assert client.get("/stale?field=0&spw=0&scan=all").json()["cells"] == [[1, 3]]
+    missing = client.get(url + "&p=0").text
+    assert "No baseline" in missing and "data-flag" not in missing

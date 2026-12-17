@@ -37,7 +37,7 @@ let carried = null; // {scan: "field/spw/scan", vertices, action}
 // An overview has no selection tool. Never resurrect a pending edit
 // when the user later opens a single scan from it.
 document.addEventListener("htmx:afterSwap", ({ detail: { target } }) => {
-  if (target.id === "waterfall" && target.querySelector('[name="overview"]')?.value === "true") carried = null;
+  if (target.id === "waterfall" && target.querySelector('[name="wf_scan"]')?.value === "all") carried = null;
 });
 
 const scanKey = (ctx) => `${ctx.field}/${ctx.spw}/${ctx.scan}`;
@@ -360,7 +360,7 @@ export function attach(root, api) {
   document.addEventListener(
     "keydown",
     (e) => {
-      if (!root.isConnected || e.target.closest("input, select, textarea, button")) return;
+      if (!root.isConnected || root.closest("#waterfall.loading") || e.target.closest("input, select, textarea, button")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
         if (e.repeat || sel.mode === "drawing" || sel.mode === "dragging") return;
         e.preventDefault();

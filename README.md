@@ -127,7 +127,7 @@ Things to know:
 ## Browsing chi-squared interactively
 
 `surfvis serve` turns `surfchi2` output into a browsable page: an
-antenna-by-antenna chi-squared grid for one scan, the histogram over all
+antenna-by-antenna chi-squared grid for one or all scans, the histogram over all
 antenna pairs beside it, and a click on any cell plotting that baseline's
 waterfall straight from the Measurement Set.
 
@@ -266,13 +266,20 @@ A bar across the top of the page runs while anything is loading. The part being
 replaced dims, and plots show a spinner until they arrive; reading a waterfall
 from the MS is the slow part.
 
+**Find outliers across an observation.** Choose **All scans** in the top
+**Scan** menu for the selected field and spectral window. The grid and
+histogram now show one χ²/dof value per baseline across those scans.
+Each value is the sum of χ² divided by the sum of counts, so scans with
+more unflagged samples contribute more. A short burst can be diluted in
+the combined value. Use the waterfall to see when it occurred.
+
 **Choose a baseline** using the two antenna menus and **Plot**, or click a
 heatmap cell. **Expand** hides the heatmap and histogram to give the waterfall
 more space. The antenna menus and arrow keys still work in this view.
 
-**All scans.** The waterfall menu offers all scans in the chi-squared store
-for the current field and spectral window. The heatmap stays on its selected
-scan, marked with a triangle on the waterfall. Time runs upwards, with gaps
+**Waterfall** initially follows the top scan selection. Its own menu lets
+you choose any individual scan or all scans independently. If the grid
+covers a single scan, a triangle marks it in the overview. Time runs upwards, with gaps
 between scans compressed. Hover for the scan, UTC, local slot, channel,
 frequency, value and flag fraction. A grey stripe marks a missing MS row.
 
@@ -282,7 +289,8 @@ available band supplies a common colour scale, labelled above the plot.
 Select **Lock colours** to keep the limits when comparing baselines. Changing
 field, spectral window or quantity releases the lock.
 
-**Click a band** to open that scan and its heatmap. The overview is read-only.
+**Click a band** to open just that scan in the waterfall. The grid and
+histogram keep their selection. The overview is read-only.
 Only a single scan offers manual flagging, and entering the overview discards
 any pending selection. Choose **All scans** again to return to the same view.
 
@@ -292,8 +300,8 @@ extent. The window follows you between baselines. **Flag overlay** toggles
 shading locally. **Flag source** changes the flags used to reduce the data.
 
 **The controls along the top** choose what you are looking at: field (listed
-by name), spw, scan, then the product. The grid covers the whole scan, every
-time and channel; `--ntimes` and `--nfreqs` only split the work in `chi2`
+by name), spw, scan, then the product. The grid covers every time and channel
+in the selected scans. `--ntimes` and `--nfreqs` only split the work in `chi2`
 (and set the per-chunk PNGs it writes).
 
 **The grid** is chi-squared per degree of freedom for every antenna pair, the
@@ -323,8 +331,7 @@ the bulk across the colourmap and saturates the outliers; it is usually the
 better view once you know where the problem is, though it degenerates when
 there are few antenna pairs. `full` is plain min-to-max.
 
-**Clicking any cell** plots that baseline's waterfall below: the whole scan by
-all channels against UTC, for the product you are viewing, so you can see
+**Clicking a cell** plots that baseline’s waterfall below. You can see
 whether the problem is a short burst, a band of channels or the whole scan.
 Flagged data is greyed out, as are slots where the MS has no data at all.
 
@@ -389,7 +396,9 @@ Every edit, undo and rollback is appended to an audit log,
 where, the scope, the polygon (in slots and channels, and as UTC times and
 frequencies) and how many cells changed. The heatmap reads it: in a scan
 with edits newer than its `chi2` run, the header says so and the cells
-those edits touched get a corner mark. With `--allow-flagging` the note
+those edits touched get a corner mark. The combined grid lists the affected
+scans. Choose one in the top scan menu to recompute its stale cells.
+With `--allow-flagging` the single-scan note
 offers **Recompute N stale cells**: `serve` forms those cells' χ² again from
 the MS, exactly as `chi2` did (same columns, model, gains, products and
 weights), and writes them into the `chi2` output in the background. The
