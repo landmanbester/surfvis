@@ -226,7 +226,7 @@ def test_colours_come_from_flag_whatever_flags_are_shown(chi2_zarr, writable_ms)
     # The scale holds through a later edit, and through the plane being evicted and read again.
     flagger.apply(0, 0, 1, names[0], names[2], np.array(_rect(6, 8, 0, 31)), corr_idx=[0])
     assert get("&flagversion=clean")[0] == get("")[0] == live
-    msdata._cached_plane.cache_clear()
+    client.app.state.plane_cache.cache_clear()
     assert get("&flagversion=clean")[0] == live
 
     # FLAG over the whole baseline leaves nothing to scale by: the data with no flags does.
@@ -464,6 +464,9 @@ def test_the_panel_offers_flagging_only_when_allowed(chi2_zarr, writable_ms):
     assert "data-flag" not in readonly and "wf-apply" not in readonly and "Cmd-Z" not in readonly
 
     client = TestClient(create_app(chi2_zarr["zarr"], ms=writable_ms, allow_flagging=True))
+    overview = client.get(url + "&overview=true").text
+    assert "wf-overview" in overview and "wf-layout" in overview
+    assert "data-flag" not in overview and "wf-apply" not in overview and "Cmd-Z" not in overview
     panel = client.get(url + "&flagversion=").text
     ctx = json.loads(html.unescape(re.search(r'data-flag="([^"]*)"', panel).group(1)))
     assert ctx == {"field": 0, "spw": 0, "scan": 1, "p": 2, "q": 0, "product": "XX", "gtable": "", "flagversion": ""}

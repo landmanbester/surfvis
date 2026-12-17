@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from surfvis.utils import gains as gains_mod
 from surfvis.web import flagging, msdata, planes, profiling, recompute, render
 from surfvis.web.flagging import BackupPendingError, Flagger, MSLockedError, StaleUndoError
-from surfvis.web.store import Chi2Store, Selection
+from surfvis.web.store import Chi2Store, Scan, Selection
 
 HERE = Path(__file__).parent
 
@@ -28,6 +28,7 @@ HERE = Path(__file__).parent
 ENV_DATA, ENV_MS, ENV_GTABLES = "SURFVIS_SERVE_DATA", "SURFVIS_SERVE_MS", "SURFVIS_SERVE_GTABLES"
 ENV_FLAGGING = "SURFVIS_SERVE_ALLOW_FLAGGING"
 ENV_PROFILE = "SURFVIS_SERVE_PROFILE"
+ENV_CACHE_BYTES = "SURFVIS_SERVE_CACHE_BYTES"
 
 
 class FlagRequest(BaseModel):
@@ -96,6 +97,7 @@ def app_from_env() -> FastAPI:
         gtables=gtables,
         allow_flagging=bool(os.environ.get(ENV_FLAGGING)),
         profile=os.environ.get(ENV_PROFILE) or None,
+        cache_bytes=int(os.environ.get(ENV_CACHE_BYTES, msdata.DEFAULT_CACHE_BYTES)),
     )
 
 
@@ -106,6 +108,7 @@ def create_app(
     allow_flagging: bool = False,
     profile: str | Path | None = None,
     warm: bool = True,
+    cache_bytes: int = msdata.DEFAULT_CACHE_BYTES,
 ) -> FastAPI:
     """Build the app around one chi-squared dataset.
 
@@ -121,9 +124,10 @@ def create_app(
             the browser is read-only unless asked otherwise.
         profile: Directory to write request timings and cProfile dumps of
             slow requests to (see :mod:`surfvis.web.profiling`). Off if None.
-        warm: Open a scan and read its rows in the background while its
+        warm: Open a scan and build its xarray-ms index in the background while its
             heatmap is on screen, so the first waterfall does not wait for
             that (on a large MS, the better part of a minute).
+        cache_bytes: Maximum bytes of waterfall planes retained by this server. Zero disables retention.
 
     Returns:
         A configured :class:`fastapi.FastAPI` instance.
@@ -131,6 +135,7 @@ def create_app(
     profiling.enable(profile)
     store = Chi2Store(data)
     app = FastAPI(title="surfvis")
+    app.state.plane_cache = msdata.PlaneCache(cache_bytes)
     app.add_middleware(profiling.ProfileMiddleware)
     app.mount("/static", RevalidatedStaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
@@ -173,6 +178,8 @@ def create_app(
 
     def _selectors(request, field, spw, scan, c="", scale="log"):
         corrs = store.products(field, spw, scan)
+        if not corrs:
+            raise HTTPException(status_code=400, detail="No product is available in every scan")
         return {
             "store": store,
             "field_names": msdata.field_names(ms_path),
@@ -199,7 +206,7 @@ def create_app(
         request: Request,
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int | None = Query(None),
+        scan: Scan | None = Query(None),
         c: str = Query(""),
         scale: str = Query("log"),
     ):
@@ -210,7 +217,7 @@ def create_app(
         if spw not in spws:
             spw = spws[0]
         numbers = store.scan_numbers(field, spw)
-        if scan not in numbers:
+        if scan not in numbers and not (scan == "all" and len(numbers) > 1):
             scan = numbers[0]
         return templates.TemplateResponse(request, "_selectors.html", _selectors(request, field, spw, scan, c, scale))
 
@@ -220,13 +227,13 @@ def create_app(
         request: Request,
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         scale: str = Query("log"),
     ):
         matrix = _matrix(field, spw, scan, c)
         if warm:
-            msdata.warm(ms_path, field, spw, scan)
+            msdata.warm(ms_path, field, spw, store.scan_numbers(field, spw)[0] if scan == "all" else scan)
 
         try:
             norm, vmin, vmax = render.make_norm(matrix.chi2_dof, scale)
@@ -256,6 +263,7 @@ def create_app(
                 "vmax": vmax,
                 "scale": scale,
                 "nvalid": matrix.nbaselines,
+                "scan_count": len(store.scan_numbers(field, spw)),
                 "worst": float(np.nanmax(matrix.chi2_dof)) if finite.size else float("nan"),
                 "median": float(np.median(finite)) if finite.size else float("nan"),
                 "query": urlencode({"field": field, "spw": spw, "scan": scan, "c": c}),
@@ -273,7 +281,7 @@ def create_app(
     def histogram_png(
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         scale: str = Query("log"),
     ):
@@ -288,17 +296,64 @@ def create_app(
 
     def _stale_mask(field: int, spw: int, scan: int) -> tuple[int, np.ndarray]:
         """Edits making cells of a scan stale, and the cells (``flagging.stale_cells``)."""
-        names = list(store.group(field, spw, scan).attrs["antenna_names"])
+        names = store.names(field, spw, scan)
         edits, mask = flagging.stale_cells(ms_path, field, spw, scan, store.cell_times(field, spw, scan), names)
         return edits, mask
 
-    def _stale(field: int, spw: int, scan: int) -> dict:
+    def _stale_note(edits: int, *, combined: bool, advice: str) -> str:
+        if not edits:
+            return ""
+        scope = "" if combined else " in this scan"
+        note = f"χ² predates {edits:,} manual edit{'s' if edits != 1 else ''}{scope}. Marked cells are stale."
+        return f"{note} {advice}" if advice else note
+
+    def _stale(field: int, spw: int, scan: Scan) -> dict:
         """What the heatmap shows about stale cells and recomputing them."""
+        if scan == "all":
+            numbers = store.scan_numbers(field, spw)
+            if not numbers:
+                raise KeyError("No scans for this field and spectral window")
+            positions = {name: i for i, name in enumerate(store.names(field, spw, scan))}
+            stale_pairs: set[tuple[int, int]] = set()
+            stale_scans = []
+            eligible = []
+            rerun = []
+            edits = recomputed = 0
+            for number in numbers:
+                count, mask = _stale_mask(field, spw, number)
+                recomputed += int(store.attrs(field, spw, number).get("recomputed_cells", 0))
+                if not count:
+                    continue
+                edits += count
+                stale_scans.append(number)
+                if flagger is not None and store.recomputable(field, spw, number) is None:
+                    eligible.append(str(number))
+                else:
+                    rerun.append(str(number))
+                ids = [positions[name] for name in store.names(field, spw, number)]
+                for i, j in zip(*np.nonzero(np.triu(mask)), strict=True):
+                    p, q = ids[i], ids[j]
+                    stale_pairs.add((min(p, q), max(p, q)))
+            advice = []
+            if eligible:
+                advice.append(f"Select a scan to recompute ({', '.join(eligible)}).")
+            if rerun:
+                advice.append(f"For scan{'s' if len(rerun) != 1 else ''} {', '.join(rerun)}, re-run chi2.")
+            return {
+                "note": _stale_note(edits, combined=True, advice=" ".join(advice)),
+                "edits": edits,
+                "cells": sorted(stale_pairs),
+                "stale_scans": stale_scans,
+                "recomputed": recomputed,
+                "can_recompute": False,
+                "why_not": " ".join(advice) or "Recompute works on individual scans.",
+            }
         edits, mask = _stale_mask(field, spw, scan)
         attrs = store.attrs(field, spw, scan)
         reason = store.recomputable(field, spw, scan) if flagger is not None else "Recomputing needs --allow-flagging"
         cells = [[int(p), int(q)] for p, q in zip(*np.nonzero(np.triu(mask)), strict=True)]
         return {
+            "note": _stale_note(edits, combined=False, advice="To update them, re-run chi2." if reason else ""),
             "edits": edits,
             "cells": cells,
             "recomputed": int(attrs.get("recomputed_cells", 0)),
@@ -309,7 +364,7 @@ def create_app(
     def _has_auto(field: int, spw: int, scan: int, name: str) -> bool:
         """Whether the MS holds ``name``'s auto-correlation in this scan."""
         try:
-            return msdata.baseline_rows(ms_path, field, spw, scan, name, name)[0].size > 0
+            return msdata.has_baseline(ms_path, field, spw, scan, name, name)
         except KeyError:  # an antenna the MS's ANTENNA table does not name
             return False
         except Exception:  # noqa: BLE001 - an unreadable MS; check() reports it as for any baseline
@@ -345,7 +400,7 @@ def create_app(
         request: Request,
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         p: int = Query(..., ge=0),
         q: int = Query(..., ge=0),
@@ -355,28 +410,46 @@ def create_app(
         gtable: str | None = Query(None),
         flagversion: str = Query(""),
         quantity: str = Query("amp"),
-    ):
-        """Return the controls and <img> wrapper; the browser then fetches the PNG.
-
-        The controls drive the waterfall only. The heatmap is what ``chi2``
-        computed, so the panel says when the two no longer describe the same
-        quantity.
-        """
+        overview: bool = Query(False),
+        wf_scan: Scan | None = Query(None),
+    ) -> HTMLResponse:
+        """Use the heatmap for names and recipe, and wf_scan for the displayed data and edits."""
         matrix = _matrix(field, spw, scan, c)
         name1, name2 = _baseline(matrix, p, q)
         auto = name1 == name2
         settings = _waterfall_settings(matrix, product, column, model, gtable, flagversion, quantity, auto)
         base = {"field": field, "spw": spw, "scan": scan, "c": c, "p": p, "q": q}
         offered = _gain_tables()
-        if auto and matrix.autos is None and not _has_auto(field, spw, scan, name1):
-            # Only a zarr from before chi2 recorded autos offers the diagonal without
-            # them; when it says, the scan query (seconds on a large MS) is not needed.
+        scans = store.scan_numbers(field, spw)
+        # The upper selector owns the matrix. Only the lower selector
+        # changes on drill-down. Accept the original overview URL too.
+        if wf_scan is None:
+            wf_scan = "all" if overview and len(scans) > 1 else scan
+        if wf_scan != "all" and wf_scan not in scans:
+            raise HTTPException(status_code=404, detail=f"No such scan: {wf_scan}")
+        overview = wf_scan == "all"
+        reference = scans[0] if scan == "all" else scan
+        scan = reference if overview else wf_scan
+        # /flag takes indices in this specific scan's group. The summary
+        # may have a different antenna order, or extra antennas.
+        names = store.names(field, spw, scan)
+        present = name1 in names and name2 in names
+        pair = (names.index(name1), names.index(name2)) if present else None
+        layout = None
+        if not overview and not present:
+            problems = [f"No baseline {name1}–{name2} in scan {scan}"]
+        elif not overview and auto and matrix.autos is None and not _has_auto(field, spw, scan, name1):
+            # Older stores lack the auto-correlation attribute.
             problems = [f"{name1} has no auto-correlation in scan {scan} of this Measurement Set"]
         elif not _allowed(settings["gtable"]):
             problems = [
                 f"gain table {settings['gtable']!r} is not one this server offers; "
                 "pass it to surfvis serve with --gtable, or put it in a *.qc directory next to the MS"
             ]
+        elif overview:
+            # A missing solution, column or baseline in one scan must leave
+            # the others visible. Each block reports its own errors.
+            problems = []
         else:
             problems = msdata.check(
                 ms_path,
@@ -389,6 +462,12 @@ def create_app(
                 gtable=settings["gtable"],
                 flagversion=settings["flagversion"],
             )
+        if not problems:
+            try:
+                layout = msdata.waterfall_layout(ms_path, field, spw, scan, scans if overview else [scan])
+            except (KeyError, ValueError, OSError) as exc:
+                problems = [str(exc)]
+        menu_scan = layout["menu_scan"] if layout else scan
         defaults = _waterfall_settings(matrix, "", "", None, None, "", "amp", auto)
         # Controls the user moved off the heatmap's setting. Clicking another
         # cell sends these along, so a choice survives a change of baseline.
@@ -406,9 +485,9 @@ def create_app(
                 "value": float(matrix.chi2_dof[p, q]),
                 # The column is corrected and has a model subtracted, so only
                 # visibility-like columns make sense; WEIGHT does not.
-                "columns": _columns(ms_path, field, spw, scan, complex_only=True),
-                "models": _columns(ms_path, field, spw, scan, complex_only=True),
-                "products": _products(ms_path, field, spw, scan),
+                "columns": _columns(ms_path, field, spw, menu_scan, complex_only=True),
+                "models": _columns(ms_path, field, spw, menu_scan, complex_only=True),
+                "products": _products(ms_path, field, spw, menu_scan),
                 "flagversions": msdata.flag_versions(ms_path),
                 "no_flags": msdata.NO_FLAGS,
                 "quantities": msdata.QUANTITIES,
@@ -419,19 +498,25 @@ def create_app(
                 "differs": not auto and bool(keep - {"quantity"}),
                 "problems": problems,
                 # What a selection drawn on this panel is posted with (see /flag).
-                "flagging": flagger is not None,
+                "overview": overview,
+                "layout": layout,
+                "scans": scans,
+                "wf_scan": wf_scan,
+                "flagging": flagger is not None and not overview,
                 # The antennas a selection's scope can widen to, as (index, name).
-                "scope_antennas": list(dict.fromkeys((matrix.antenna_names.index(n), n) for n in (name1, name2))),
+                "scope_antennas": [(i, names[i]) for i in dict.fromkeys(pair or ())],
                 "flag_context": {
                     "field": field,
                     "spw": spw,
                     "scan": scan,
-                    "p": p,
-                    "q": q,
+                    "p": pair[0],
+                    "q": pair[1],
                     "product": settings["product"],
                     "gtable": settings["gtable"],
                     "flagversion": settings["flagversion"],
-                },
+                }
+                if pair and not overview
+                else None,
             },
         )
 
@@ -478,7 +563,7 @@ def create_app(
     def waterfall_bin(
         field: int = Query(...),
         spw: int = Query(...),
-        scan: int = Query(...),
+        scan: Scan = Query(...),
         c: str = Query(...),
         p: int = Query(..., ge=0),
         q: int = Query(..., ge=0),
@@ -495,6 +580,7 @@ def create_app(
         max_t: int = Query(1024),
         max_c: int = Query(1024),
         meta: bool = Query(False),
+        band: int | None = Query(None),
     ):
         """A window of one baseline's waterfall, reduced to at most max_t x max_c bins, for the canvas."""
         if quantity not in msdata.QUANTITIES:
@@ -503,18 +589,33 @@ def create_app(
         name1, name2 = _baseline(matrix, p, q)
         settings = _waterfall_settings(matrix, product, column, model, gtable, flagversion, quantity, name1 == name2)
         settings.pop("quantity")
+        settings.pop("flagversion")
         if not _allowed(settings["gtable"]):
             raise HTTPException(status_code=403, detail="That gain table is not one this server offers.")
-        try:
-            wf = msdata.cached_plane(
+        # Resolve the baseline by name and the recipe from the reference
+        # heatmap before choosing a scan. Its antenna positions may differ.
+        if band is not None:
+            if band not in store.scan_numbers(field, spw):
+                raise HTTPException(status_code=404, detail=f"No such scan: {band}")
+            scan = band
+        elif scan == "all":
+            raise HTTPException(status_code=400, detail="A waterfall block needs one scan band")
+
+        def read_plane(version: str) -> msdata.Waterfall:
+            return msdata.cached_plane(
                 ms_path,
                 field,
                 spw,
                 scan,
                 name1,
                 name2,
+                cache=app.state.plane_cache,
+                flagversion=version,
                 **settings,
             )
+
+        try:
+            wf = read_plane(flagversion)
         except (KeyError, IndexError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -534,12 +635,8 @@ def create_app(
                 # drawn: every flag version, "none" and later edits share it, so
                 # switching flags never rescales. When FLAG leaves nothing to scale
                 # by, it comes from the data with no flags at all.
-                def plane_with(version):
-                    if version == settings["flagversion"]:
-                        return wf
-                    return msdata.cached_plane(
-                        ms_path, field, spw, scan, name1, name2, **{**settings, "flagversion": version}
-                    )
+                def plane_with(version: str) -> msdata.Waterfall:
+                    return wf if version == flagversion else read_plane(version)
 
                 basis = plane_with("")
                 if not (~basis.flags & np.isfinite(basis.plane)).any():
@@ -557,6 +654,9 @@ def create_app(
             "c1": c1,
             "tstep": block.tstep,
             "cstep": block.cstep,
+            "scan": scan,
+            "missing_slots": wf.missing_slots,
+            "data_stamp": wf.data_stamp,
             "ntime": ntime,
             "nchan": nchan,
             "vmin": vmin,
@@ -658,7 +758,7 @@ def create_app(
         return {"undone": edit.id, **edit.summary()}
 
     @app.get("/stale")
-    def stale(field: int = Query(...), spw: int = Query(...), scan: int = Query(...)):
+    def stale(field: int = Query(...), spw: int = Query(...), scan: Scan = Query(...)):
         """Which baselines of a scan have edits newer than its χ², from the audit log."""
         try:
             return _stale(field, spw, scan)

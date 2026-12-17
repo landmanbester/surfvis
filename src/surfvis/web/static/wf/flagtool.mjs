@@ -34,6 +34,11 @@ const BACKUP_POLL_MS = 3000;
 // state, since every panel imports this one module.
 let carried = null; // {scan: "field/spw/scan", vertices, action}
 
+// Discard on navigation, even if the destination has no tool or fails to load.
+document.addEventListener("wf:discard", () => {
+  carried = null;
+});
+
 const scanKey = (ctx) => `${ctx.field}/${ctx.spw}/${ctx.scan}`;
 
 async function postJSON(url, body, signal = undefined) {
@@ -70,6 +75,7 @@ export function attach(root, api) {
   const undoBtn = root.querySelector(".wf-undo");
   const actionBtns = [...root.querySelectorAll(".wf-action button")];
   const status = root.querySelector(".wf-flagstatus");
+  const bar = root.querySelector(".wf-flagbar");
   const life = api.life;
 
   let spans = null; // the pending selection's cells
@@ -139,6 +145,7 @@ export function attach(root, api) {
 
   // A selection just closed: shade it, count it, remember it for the next baseline.
   async function onPending() {
+    if (life.aborted) return;
     spans = rasterise(sel.vertices, view.ntime, view.nchan);
     dry = null;
     uncountable = false;
@@ -155,11 +162,11 @@ export function attach(root, api) {
     if (uncountable) return;
     try {
       const out = await postJSON("/flag", body({ dry_run: true }), dryAbort.signal);
-      if (id !== dryFor || sel.mode !== "pending") return;
+      if (life.aborted || id !== dryFor || sel.mode !== "pending") return;
       dry = out;
       say(backupReady ? `Enter to ${action}, Esc to cancel.${against}` : against.trim());
     } catch (err) {
-      if (id !== dryFor) return;
+      if (life.aborted || id !== dryFor) return;
       uncountable = true;
       say(err.message, true);
     }
@@ -193,7 +200,7 @@ export function attach(root, api) {
       say(out.action === "unflag" ? `Unflagged ${n} cells.` : `Flagged ${n} new cells.`);
       // The heatmap marks what this edit made stale.
       document.dispatchEvent(new CustomEvent("surfvis:flagged"));
-      await api.reload();
+      if (!life.aborted) await api.reload();
     } catch (err) {
       say(err.message, true);
       if (err.status === 503) pollBackup();
@@ -216,12 +223,12 @@ export function attach(root, api) {
       undone = true;
       say(`Undid ${edit.description}.`);
       document.dispatchEvent(new CustomEvent("surfvis:flagged"));
-      if (sameBaseline(edit, ctx, name1, name2)) await api.reload();
+      if (!life.aborted && sameBaseline(edit, ctx, name1, name2)) await api.reload();
     } catch (err) {
       say(err.message, true);
     } finally {
       busy = false;
-      await loadState();
+      if (!life.aborted) await loadState();
       // The undo may have unflagged cells a pending selection covers: count
       // again. Not after a failure, whose message the count would replace.
       if (undone && sel.mode === "pending") onPending();
@@ -230,8 +237,9 @@ export function attach(root, api) {
 
   async function loadState() {
     try {
-      const res = await fetch("/flag/state");
+      const res = await fetch("/flag/state", { signal: life });
       const state = await res.json();
+      if (life.aborted) return;
       if (!state.enabled) {
         disabled = "Flagging is disabled on this server.";
       } else if (state.broken) {
@@ -247,6 +255,7 @@ export function attach(root, api) {
         pollBackup();
       }
     } catch (err) {
+      if (life.aborted) return;
       say(`Could not read the flagging state: ${err.message}`, true);
     }
     refreshButtons();
@@ -305,7 +314,7 @@ export function attach(root, api) {
   canvas.addEventListener(
     "pointerdown",
     (e) => {
-      if (disabled || busy || !ours(e) || !api.inPlot(e.offsetX, e.offsetY)) return;
+      if (bar.inert || disabled || busy || !ours(e) || !api.inPlot(e.offsetX, e.offsetY)) return;
       e.preventDefault();
       // preventDefault keeps focus where it was; a focused control would
       // swallow Enter, Esc and Ctrl-Z, so the canvas press takes it away.
@@ -351,7 +360,7 @@ export function attach(root, api) {
   document.addEventListener(
     "keydown",
     (e) => {
-      if (!root.isConnected || e.target.closest("input, select, textarea, button")) return;
+      if (bar.inert || !root.isConnected || root.closest("#waterfall.loading") || e.target.closest("input, select, textarea, button")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
         if (e.repeat || sel.mode === "drawing" || sel.mode === "dragging") return;
         e.preventDefault();
@@ -419,9 +428,13 @@ export function attach(root, api) {
       { signal: life },
     );
   }
-  life.addEventListener("abort", () => clearTimeout(pollTimer));
+  life.addEventListener("abort", () => {
+    clearTimeout(pollTimer);
+    dryAbort?.abort();
+  });
 
   loadState().then(() => {
+    if (life.aborted) return;
     // A selection carried over from the previous baseline of this scan.
     if (!disabled && carried && carried.scan === scanKey(ctx)) {
       sel.setPending(carried.vertices);

@@ -172,3 +172,27 @@ body:has(.plot.loading) .grid i[data-pq] { cursor: progress; }
   .heatmap-row { grid-template-columns: minmax(0, 1fr); }
   .hist { padding: 0; }
 }
+
+#baseline:not([hidden]) {
+  display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center;
+  padding: 0.55rem 1rem; color: var(--muted); font-size: 0.8rem;
+}
+#baseline label { display: flex; align-items: center; gap: 0.6rem; }
+#baseline select { max-width: min(15rem, 30vw); }
+.baseline-status { color: #ffb099; }
+#restore-grid { margin-left: auto; }
+body:not(.expanded) #restore-grid, body:has(.wf-expand) #restore-grid, .expanded #heatmap { display: none; }
+.expanded main { padding-top: 0; }
+.expanded .panel { padding: 0.6rem; }
+.expanded .panel-head { display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap; }
+.expanded .meta { margin: 0; }
+.wf-bar { flex-wrap: wrap; gap: 0.45rem 0.9rem; }
+.wf-title { flex: 1 1 18rem; min-width: 0; }
+.wf-overview { color: var(--muted); font-size: 0.8rem; margin-bottom: 0.6rem; }
+.wf-progress, .wf-scale { color: var(--text); margin-left: 0.7rem; }
+.wf-errors { color: #ffb099; font-size: 0.8rem; overflow-wrap: anywhere; margin-bottom: 0.5rem; }
+.wf:has(.wf-overview) canvas { cursor: zoom-in; }
+.wf .wf-readout { min-height: 1.5em; }
+.wf .plot { min-width: 0; }
+.controls.sub select { max-width: 100%; }
+.controls.sub label { min-width: 0; }

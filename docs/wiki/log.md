@@ -2,11 +2,31 @@
 type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
-timestamp: 2026-12-15
-last_verified_commit: 5bf9f57
+timestamp: 2026-12-17
+last_verified_commit: 2a68dd0
 ---
 
 # Wiki changelog
+
+## 2026-12-17 — Scan navigation and recomputation (verified at `2a68dd0`)
+
+- Updated [the web app](web-app.md) for failed navigation, pending edits,
+  interrupted flag refreshes and recomputing reordered scans in a combined summary.
+
+## 2026-12-17 — Configurable waterfall cache (verified at `f478126`)
+
+- Documented [the server cache](web-app.md#plane-cache), its memory budget
+  and how `serve --cache-gib` reaches the reload worker.
+
+## 2026-12-17 — Observation summaries (verified at `55481a6`)
+
+- Updated [the web app](web-app.md) for pooled scan totals, histogram endpoints,
+  independent waterfall navigation and scan-local flagging.
+
+## 2026-12-15 — All-scans waterfall (verified at `6c18742`)
+
+- Updated [the web app](web-app.md) for progressive scan bands, row-map reads,
+  the byte-bounded plane cache, navigation and the single-scan editing boundary.
 
 ## 2026-12-15 — hip-cargo 0.5.0 (verified at `5bf9f57`)
 

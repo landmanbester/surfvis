@@ -22,6 +22,14 @@
     {% include "_selectors.html" %}
   </section>
 
+  <form id="baseline" hidden>
+    <label>Baseline <select aria-label="First antenna"></select></label>
+    <span>×</span>
+    <select aria-label="Second antenna"></select>
+    <button class="wf-button" type="submit">Plot</button>
+    <span class="baseline-status" role="status"></span>
+    <button class="wf-button" id="restore-grid" type="button">Show heatmap</button>
+  </form>
   <main>
     <!-- Filled by the selector form's load trigger; a second trigger here fetched it twice. -->
     <section id="heatmap">

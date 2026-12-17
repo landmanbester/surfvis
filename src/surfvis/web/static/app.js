@@ -1,5 +1,5 @@
 import { Carry } from "./carry.mjs";
-import { jobText, recomputedNote, recomputeLabel, staleCells, staleNote } from "./stale.mjs";
+import { includesScan, jobText, recomputedNote, recomputeLabel, staleCells } from "./stale.mjs";
 
 // Behaviour htmx does not cover: loading feedback, the selected baseline,
 // the hover readout, keyboard navigation, and carrying waterfall settings
@@ -33,16 +33,133 @@ function markSelected() {
   cellFor(selected)?.classList.add("selected");
 }
 
-// Dim whatever a request is about to replace, so a click visibly did something.
-document.body.addEventListener("htmx:beforeRequest", (e) => e.detail.target.classList.add("loading"));
-document.body.addEventListener("htmx:afterRequest", (e) => e.detail.target.classList.remove("loading"));
+// The picker and keyboard both use the grid's normal click path, including
+// the auto-correlation check and settings carried between baselines.
+const picker = document.getElementById("baseline");
+const [first, second] = picker.querySelectorAll("select");
+const pickerStatus = picker.querySelector(".baseline-status");
+
+function syncPicker() {
+  const data = gridData();
+  if (!data) return;
+  picker.hidden = false;
+  for (const [i, select] of [first, second].entries()) {
+    select.replaceChildren(...data.names.map((name) => new Option(name, name)));
+    select.value = data.names.includes(selected?.[i]) ? selected[i] : data.names[i] ?? data.names[0];
+  }
+  pickerStatus.textContent = "";
+}
+
+picker.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (navigation) return;
+  const cell = cellFor([first.value, second.value]);
+  if (!cell) {
+    pickerStatus.textContent = "This scan has no data for that pair.";
+    return;
+  }
+  document.activeElement?.blur();
+  cell.click();
+  document.getElementById("waterfall").scrollIntoView({ block: "start" });
+});
+
+function expandWaterfall(expanded) {
+  document.body.classList.toggle("expanded", expanded);
+  const button = document.querySelector(".wf-expand");
+  if (button) button.textContent = expanded ? "Collapse" : "Expand";
+  document.dispatchEvent(new Event("wf:resize"));
+}
+
+document.getElementById("restore-grid").addEventListener("click", () => expandWaterfall(false));
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".wf-expand")) return;
+  expandWaterfall(!document.body.classList.contains("expanded"));
+  window.scrollTo(0, 0);
+});
+
+// A selector changes before /scans and /heatmap have replaced the grid.
+// Retire the previous scan's edit tool and ignore its grid until then.
+let navigation = null;
+let panelRequest = null;
+let pendingRedraw = null;
+const waterfall = document.getElementById("waterfall");
+const heatmap = document.getElementById("heatmap");
+
+function discardSelection() {
+  document.dispatchEvent(new Event("wf:discard"));
+}
+
+function retirePanel() {
+  const root = waterfall.querySelector(".wf");
+  if (!root) return;
+  root.inert = true;
+  root.waterfall?.dispose();
+}
+
+document.body.addEventListener("htmx:beforeRequest", (e) => {
+  const { target, xhr } = e.detail;
+  target.classList.add("loading");
+  if (target === waterfall) {
+    panelRequest = xhr;
+    retirePanel();
+    return;
+  }
+  if (target !== heatmap && target.id !== "selectors") return;
+  navigation = xhr;
+  // A new summary scope resets the waterfall. Keep a local drill-down
+  // across baseline, product and colour-scale changes.
+  if (target.id === "selectors") {
+    delete carry.params.wf_scan;
+    discardSelection();
+  }
+  heatmap.inert = picker.inert = true;
+  if (!selected) return;
+  panelRequest = null;
+  htmx.trigger(waterfall, "htmx:abort");
+  retirePanel();
+  waterfall.textContent = "Loading scan…";
+});
+
+function failedRequest({ detail: { xhr } }) {
+  const summary = xhr === navigation;
+  if (!summary && xhr !== panelRequest) return;
+  discardSelection();
+  carry.reset();
+  expandWaterfall(false);
+  const message = document.createElement("p");
+  message.className = "problems";
+  message.setAttribute("role", "alert");
+  if (summary) {
+    navigation = pendingRedraw = null;
+    picker.hidden = true;
+    waterfall.replaceChildren();
+    message.textContent = "Could not load the summary. Change the selection or reload the page.";
+    heatmap.replaceChildren(message);
+    heatmap.inert = false;
+  } else {
+    panelRequest = null;
+    message.textContent = "Could not load the waterfall. Select a baseline to retry.";
+    waterfall.replaceChildren(message);
+  }
+}
+
+document.body.addEventListener("htmx:afterRequest", (e) => {
+  const { target, failed, xhr } = e.detail;
+  target.classList.remove("loading");
+  if (failed || xhr.status === 204) failedRequest(e);
+});
+// Transport errors have no HTTP response. An intentional hx-sync abort
+// also has status zero, but it is followed by the replacement request.
+document.body.addEventListener("htmx:sendError", failedRequest);
+document.body.addEventListener("htmx:timeout", failedRequest);
 
 // A cell click carries the waterfall controls the user moved off the
 // heatmap's defaults, so a choice survives a change of baseline (carry.mjs).
 const carry = new Carry();
 document.body.addEventListener("htmx:afterSettle", (e) => {
-  if (e.detail.target.id !== "waterfall") return;
+  if (e.detail.target !== waterfall || e.detail.xhr !== panelRequest) return;
   const panel = e.detail.target.querySelector(".panel");
+  expandWaterfall(document.body.classList.contains("expanded"));
   if (!panel) return carry.reset();
   const keep = Object.fromEntries([...panel.querySelectorAll(".keep")].map((el) => [el.name, el.value]));
   carry.settled(keep, Boolean(panel.dataset.auto));
@@ -50,6 +167,7 @@ document.body.addEventListener("htmx:afterSettle", (e) => {
 
 document.body.addEventListener("change", (e) => {
   const panel = e.target.closest("#waterfall .panel");
+  if (panel && e.target.name === "wf_scan") discardSelection();
   if (panel && e.target.name) carry.changed(e.target.name, Boolean(panel.dataset.auto));
 });
 
@@ -64,15 +182,26 @@ document.body.addEventListener("click", (e) => {
   const data = gridData();
   const [p, q] = pq(cell);
   selected = [data.names[p], data.names[q]];
+  [first.value, second.value] = selected;
+  pickerStatus.textContent = "";
   markSelected();
 });
 
 document.body.addEventListener("htmx:afterSettle", (e) => {
   if (e.detail.target.id !== "heatmap") return;
+  if (navigation && navigation !== e.detail.xhr) return;
+  navigation = null;
+  heatmap.inert = picker.inert = false;
+  syncPicker();
   markSelected();
+  if (pendingRedraw) {
+    const where = pendingRedraw;
+    pendingRedraw = null;
+    redrawHeatmap(where);
+  }
   // A new field, scan, bin or product: follow the selected baseline into it,
   // rather than leave a waterfall from somewhere else on screen.
-  if (!selected || !document.querySelector("#waterfall .panel")) return;
+  if (!selected) return;
   const cell = cellFor(selected);
   if (cell) {
     cell.click();
@@ -81,9 +210,20 @@ document.body.addEventListener("htmx:afterSettle", (e) => {
     hint.className = "hint";
     const what = selected[0] === selected[1] ? `${selected[0]}'s auto-correlation` : `${selected[0]} \u00d7 ${selected[1]}`;
     hint.textContent = `${what} has no data here. Click a cell to plot another baseline.`;
+    document.querySelector(".wf")?.waterfall?.dispose();
     document.getElementById("waterfall").replaceChildren(hint);
+    expandWaterfall(false);
     carry.reset(); // no panel, so nothing to carry, as before a first click
   }
+});
+
+// Drill down in the lower panel without moving the heatmap or histogram.
+document.addEventListener("wf:open-scan", (event) => {
+  if (navigation || waterfall.classList.contains("loading")) return;
+  const selector = waterfall.querySelector('select[name="wf_scan"]');
+  if (!selector || !waterfall.contains(event.target)) return;
+  selector.value = String(event.detail);
+  if (selector.value) selector.dispatchEvent(new Event("change", { bubbles: true }));
 });
 
 // Cells whose chi-squared predates manual edits get a marker, and the header
@@ -99,8 +239,8 @@ function markStale(stale) {
   });
   const note = document.getElementById("stale-note");
   if (note) {
-    note.querySelector(".stale-text").textContent = staleNote(stale);
-    note.hidden = !staleNote(stale);
+    note.querySelector(".stale-text").textContent = stale.note;
+    note.hidden = !stale.note;
     const button = document.getElementById("recompute");
     button.textContent = recomputeLabel(stale);
     button.hidden = !button.textContent;
@@ -112,9 +252,8 @@ function markStale(stale) {
   }
 }
 
-const sameScan = (a, b) => a && b && a.field === b.field && a.spw === b.spw && a.scan === b.scan;
-
 async function refreshStale() {
+  const grid = document.getElementById("grid-data");
   const where = gridData()?.where;
   if (!where) return;
   try {
@@ -122,7 +261,7 @@ async function refreshStale() {
     if (!res.ok) return;
     const stale = await res.json();
     // Only if the heatmap on screen is still the one asked about.
-    if (sameScan(gridData()?.where, where)) markStale(stale);
+    if (grid.isConnected && !navigation) markStale(stale);
   } catch (_) {}
 }
 
@@ -148,18 +287,28 @@ function recomputeButton(enabled) {
 }
 
 async function redrawHeatmap(where) {
-  const query = gridData()?.query;
-  if (!query) return;
-  const res = await fetch(`/heatmap?${query}`);
-  if (!res.ok) throw new Error(`Could not redraw the heatmap (HTTP ${res.status}); reload the page`);
-  const html = await res.text();
-  if (!sameScan(gridData()?.where, where)) return; // the user moved on
-  const target = document.getElementById("heatmap");
-  target.innerHTML = html;
-  htmx.process(target);
-  markSelected();
-  markStale(gridData()?.stale);
-  target.querySelectorAll("img[data-plot]:not([src])").forEach(loadPlot);
+  // A navigation already in flight may have read the old totals.
+  if (navigation) {
+    pendingRedraw = where;
+    return;
+  }
+  const grid = document.getElementById("grid-data");
+  const data = gridData();
+  if (!includesScan(data?.where, where)) return;
+  try {
+    const res = await fetch(`/heatmap?${data.query}`);
+    if (!res.ok) throw new Error(`Could not redraw the heatmap (HTTP ${res.status}). Reload the page.`);
+    const html = await res.text();
+    // The product or scale can change even if the scan hasn't.
+    if (navigation || !grid.isConnected) return;
+    heatmap.innerHTML = html;
+    htmx.process(heatmap);
+    markSelected();
+    markStale(gridData()?.stale);
+    heatmap.querySelectorAll("img[data-plot]:not([src])").forEach(loadPlot);
+  } catch (err) {
+    if (!navigation && grid.isConnected) recomputeStatus(err.message, true);
+  }
 }
 
 async function pollRecompute(where, id) {
@@ -169,26 +318,26 @@ async function pollRecompute(where, id) {
     try {
       job = await (await fetch("/recompute/state")).json();
     } catch (err) {
+      if (!includesScan(gridData()?.where, where)) return;
       recomputeButton(true);
       return recomputeStatus(`Lost track of the recompute: ${err.message}`, true);
     }
-    if (!sameScan(gridData()?.where, where)) return; // the user moved on; the job carries on
+    const visible = includesScan(gridData()?.where, where);
     if (job.id !== id) {
+      if (!visible) return;
       // Another tab started a job since, or the server restarted: ours is over.
       recomputeButton(true);
       return recomputeStatus("The recompute's outcome is unknown; reload to see the cells.", true);
     }
     if (job.state === "running") {
-      recomputeStatus(jobText(job));
+      if (visible) recomputeStatus(jobText(job));
       continue;
     }
-    recomputeStatus(jobText(job), job.state !== "done");
-    if (job.state !== "done") return recomputeButton(true);
-    try {
-      await redrawHeatmap(where);
-    } catch (err) {
-      recomputeStatus(err.message, true);
+    if (visible) {
+      recomputeStatus(jobText(job), job.state !== "done");
+      if (job.state !== "done") recomputeButton(true);
     }
+    if (job.state === "done") await redrawHeatmap(where);
     return;
   }
 }
@@ -207,24 +356,27 @@ document.body.addEventListener("click", async (e) => {
     });
     const job = await res.json();
     if (!res.ok) {
+      if (!includesScan(gridData()?.where, where)) return;
       recomputeStatus(job.detail || `HTTP ${res.status}`, true);
       button.disabled = false;
       return;
     }
-    recomputeStatus(jobText(job));
+    if (includesScan(gridData()?.where, where)) recomputeStatus(jobText(job));
     pollRecompute(where, job.id);
   } catch (err) {
-    recomputeStatus(err.message, true);
+    if (includesScan(gridData()?.where, where)) recomputeStatus(err.message, true);
     button.disabled = false;
   }
 });
 
 // The waterfall panel is drawn by static/wf/widget.mjs; mount it whenever the panel is (re)rendered.
 document.body.addEventListener("htmx:afterSettle", (e) => {
-  if (e.detail.target.id !== "waterfall") return;
+  if (e.detail.target !== waterfall || e.detail.xhr !== panelRequest) return;
   const root = e.detail.target.querySelector(".wf[data-src]");
   if (!root) return;
-  import(root.dataset.module).then((m) => m.mount(root));
+  import(root.dataset.module).then((m) => {
+    if (!root.inert) m.mount(root);
+  });
 });
 
 // Hover: a tooltip at the cursor and the readout under the grid, both naming
@@ -276,7 +428,7 @@ document.body.addEventListener("mousemove", (e) => {
 // diagonal, unless the MS has auto-correlations).
 document.addEventListener("keydown", (e) => {
   const steps = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-  if (!(e.key in steps) || e.target.closest("input, select, textarea")) return;
+  if (navigation || !(e.key in steps) || e.target.closest("input, select, textarea")) return;
   // Mid-selection on the waterfall: moving on would drop the half-drawn shape.
   if (document.querySelector('#waterfall .wf[data-drawing="1"]')) return;
   const current = cellFor(selected);
@@ -337,7 +489,10 @@ function pageName() {
     const el = document.querySelector(`#selectors select[name="${name}"]`);
     return el ? el.selectedOptions[0]?.textContent.trim() : "";
   };
-  const parts = ["surfvis", pick("field"), `scan${pick("scan")}`, pick("c")];
+  const scan = document.querySelector('#selectors [name="scan"]').value;
+  const shown = waterfall.querySelector('[name="wf_scan"]')?.value;
+  const parts = ["surfvis", pick("field"), scan === "all" ? "all-scans" : `scan${scan}`, pick("c")];
+  if (shown && shown !== scan) parts.push(`waterfall-${shown}`);
   if (selected && document.querySelector("#waterfall .panel")) {
     parts.push(selected[0] === selected[1] ? `${selected[0]}-auto` : `${selected[0]}-${selected[1]}`);
   }

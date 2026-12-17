@@ -29,7 +29,7 @@ export class View {
     this.win = { ...this.extent };
   }
 
-  zoomAt(factor, t, c) {
+  zoomAt(factor, t, c, axes = "both") {
     const e = this.extent;
     const axis = (lo, hi, at, min, max) => {
       const full = max - min;
@@ -37,8 +37,8 @@ export class View {
       const nlo = at - ((at - lo) * w) / (hi - lo);
       return fit(nlo, nlo + w, min, max);
     };
-    [this.win.t0, this.win.t1] = axis(this.win.t0, this.win.t1, t, e.t0, e.t1);
-    [this.win.c0, this.win.c1] = axis(this.win.c0, this.win.c1, c, e.c0, e.c1);
+    if (axes !== "frequency") [this.win.t0, this.win.t1] = axis(this.win.t0, this.win.t1, t, e.t0, e.t1);
+    if (axes !== "time") [this.win.c0, this.win.c1] = axis(this.win.c0, this.win.c1, c, e.c0, e.c1);
   }
 
   pan(dt, dc) {

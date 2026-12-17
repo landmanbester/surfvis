@@ -91,8 +91,13 @@ stack, `[web]` the browser. The Dockerfile installs `[full,web]`.
 Data flow for the browser: `chi2 --dataout` writes χ² and counts per
 `(product, antenna, antenna)`, summed over the scan, one zarr group per
 `(field, spw, scan)`. `--ntimes`/`--nfreqs` only chunk the work (and the
-per-chunk PNGs); the browser shows one scan at a time. `serve` reads that for the heatmap and only opens the MS
-when a waterfall is requested. The waterfall's model / gain table / flag
+per-chunk PNGs). The main scan selector controls the heatmap and histogram.
+For `scan=all`, align by antenna name and sum χ² and counts before dividing.
+The independent waterfall selector (`wf_scan`) can show one scan or all
+scans of that field and spw in time order. Only individual scans are editable.
+Resolve flag indices in the displayed scan’s antenna order.
+Each block belongs to one scan, with local slots and its own gains. The
+heatmap warms the MS index and the waterfall requests visibilities on demand. The waterfall's model / gain table / flag
 version / product controls recompute the waterfall only; they default to how
 `chi2` formed the heatmap, and the panel says when they no longer match.
 
@@ -150,15 +155,16 @@ or count. `chi2` still skips them and records `autocorrelations` per scan.
 **Baselines are presented upper-triangular.** xarray-ms converts a row stored
 as `ANTENNA1 > ANTENNA2` on read (conjugated, cross-hands swapped), so gains,
 labels and titles follow `baseline_antenna1/2_name` (`msdata.view_order`).
-Code that touches MS rows directly -- flag versions, `Flagger` -- gets a
-`reversed` mask from `msdata.baseline_rows` and swaps cross-hands on those
-rows (`msdata.reversed_correlations`). xarray-ms drops non-standard columns
+Waterfall reads of FLAG and saved versions use the partition's `row_map`
+and `flipped`. `Flagger` gets a `reversed` mask from `msdata.baseline_rows`.
+Both swap cross-hands on reversed rows (`msdata.reversed_correlations`).
+xarray-ms drops non-standard columns
 from partitions with reversed rows unless their orientation is declared, so
 `_open_partition` declares every non-standard 2-D column `hermitian`.
 
-**xarray-ms decodes TIME to unix seconds.** Gain tables and flag versions are
-keyed on the raw MJD-second `TIME`, so `msdata.ms_times()` adds the offset back
-before matching anything against them.
+**xarray-ms decodes TIME to unix seconds.** Gain tables are keyed on raw
+MJD-second `TIME`, so `msdata.ms_times()` adds the offset back before matching.
+Saved flags use the main table's row numbers.
 
 **xarray-ms's default partition schema is wrong for us.** It omits `FIELD_ID`
 and `SCAN_NUMBER`. Use `("FIELD_ID", "DATA_DESC_ID", "SCAN_NUMBER")` — it
@@ -194,8 +200,12 @@ the MSv4 view unless `FEED` (validated against ANTENNA1/2), `STATE`, and the
 **`--dataout` and `--imagesout` are deleted and recreated** on every `chi2` run.
 
 **The canvas waterfall's plane cache is memory-heavy.** `msdata.cached_plane`
-keeps four planes at ~9 bytes per cell (complex64 + flags), so 450 x 32768 is
-~130 MB each; keep it complex64 and never cache `values`.
+uses the server's byte-bounded LRU (`serve --cache-gib`, default 0.5 GiB,
+zero disables retention). A 450 x 32768 plane
+costs ~130 MB at 9 bytes per cell. Keep it complex64 and never cache `values`.
+Read waterfall flags using xarray-ms's existing `row_map` and `flipped` via
+`msdata._partition`. A TaQL pass per scan in the viewer costs minutes on
+ESO137. The flag writer and recompute still use `scan_rows`.
 
 **Nothing cached may hold FLAG.** `msdata._baseline_flags` reads FLAG (or a
 flag version) by row with arcae on every request; cached planes hold only the
