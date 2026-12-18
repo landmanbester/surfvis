@@ -98,13 +98,14 @@ def test_overview_reuses_planes_without_taql(tmp_path: Path, monkeypatch: pytest
     from tests.fixtures.ms import make_ms
 
     ms = str(tmp_path / "many.ms")
-    make_ms(ms, nant=3, nscan=24, ntime=3, hot=None)
+    make_ms(ms, nant=3, nscan=40, ntime=3, hot=None)
     monkeypatch.setattr(msdata, "scan_rows", lambda *a: pytest.fail("TaQL query for a waterfall"))
     assert msdata.warm(ms, 0, 0, 1).result(timeout=30)
     planes = []
-    for scan in range(1, 25):
+    for scan in range(1, 41):
         planes.append(msdata.cached_plane(ms, 0, 0, scan, "m000", "m001", "XX", "DATA").plane)
     monkeypatch.setattr(msdata, "_formed", lambda *a: pytest.fail("re-read a cached scan"))
+    monkeypatch.setattr(msdata, "_open", lambda *a: pytest.fail("reopened a partition for a cached plane"))
     for scan, plane in enumerate(planes, 1):
         assert msdata.cached_plane(ms, 0, 0, scan, "m001", "m000", "XX", "DATA").plane is plane
 
@@ -116,7 +117,7 @@ def test_byte_budget_evicts_the_least_recent_plane(tiny_ms: dict) -> None:
     def read(q: int) -> np.ndarray:
         return msdata.cached_plane(tiny_ms["path"], 0, 0, 1, "m000", f"m00{q}", "XX", "DATA", cache=cache).plane
 
-    size = 9 * 12 * 32 + 8 * (12 + 32)
+    size = 9 * 12 * 32 + 8 * (12 + 32 + 12)  # complex plane, flags, time, frequency, row map
     cache = msdata.PlaneCache(2 * size)
     first, second = read(1), read(2)
     assert read(1) is first
@@ -156,6 +157,11 @@ def test_row_map_handles_gaps_reversals_and_flag_row(tmp_path: Path) -> None:
     assert bare.missing_slots == wf.missing_slots == (2,)
     assert bare.plane is wf.plane
     assert bare.flags[2].all() and bare.flags.sum() == 32
+    cache = msdata.PlaneCache(0)
+    for window in [(slice(1, 5), slice(1, 4)), (slice(2, 3), slice(5, 9)), (slice(4, 5), slice(2, 3))]:
+        zoom = cache.overlay(ms, bare, "", None, window)
+        np.testing.assert_array_equal(zoom.flags[window], expected[window])
+    assert bare.flags.sum() == 32
 
 
 @needs_web
@@ -317,3 +323,138 @@ def test_serve_cache_gib(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> No
     assert budgets == [512 * 1024**2, 64 * 1024**3, 1280 * 1024**2, 0]
     for bad in ("-1", "nan", "inf"):
         assert runner.invoke(app, args + ["--cache-gib", bad]).exit_code == 2
+
+
+@needs_web
+def test_repeated_passes_keep_lazy_scan_metadata(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    import xarray as xr
+
+    from surfvis.web import store
+
+    # Reuse a real group's schema to model a store larger than the old LRU.
+    keys = [(0, 0, n) for n in range(40)]
+    monkeypatch.setattr(store, "_discover_scans", lambda path: keys)
+    opens = []
+    real = store._open_group
+
+    def read(path: str, field: int, spw: int, scan: int) -> xr.Dataset:
+        opens.append(scan)
+        return real(path, field, spw, 1)
+
+    monkeypatch.setattr(store, "_open_group", read)
+    data = store.Chi2Store(chi2_zarr["zarr"])
+    for _ in range(2):
+        assert data.products(0, 0, "all") == ["XX", "YY"]
+        data.matrix(store.Selection(0, 0, "all", "XX"))
+        data.names(0, 0, "all")
+    assert opens == list(range(40))
+    single = store.Selection(0, 0, 1, "XX")
+    matrix = data.matrix(single)
+    assert data.matrix(single) is matrix
+    data.invalidate()
+    assert data.matrix(single) is not matrix
+    assert len(opens) == 41 and opens[-1] == 1
+
+
+@needs_web
+def test_profile_cached_drilldown(chi2_zarr: dict, profile_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web import msdata, profiling
+    from surfvis.web.app import create_app
+
+    monkeypatch.setattr(profiling, "SLOW", 0)
+    out = profile_dir / "timings"
+    ms = chi2_zarr["ms"]["path"]
+    msdata.invalidate(ms)
+    try:
+        with TestClient(create_app(chi2_zarr["zarr"], profile=out, cprofile=False)) as client:
+            assert msdata.warm(ms, 0, 0, 1).result(timeout=30)
+            url = "/waterfall.bin?field=0&spw=0&scan=all&c=XX&p=1&q=5&band=1"
+            for window in ("&max_t=2", "&t0=2&t1=5&c0=3&c1=9"):
+                assert client.get(url + window).status_code == 200
+    finally:
+        profiling.enable(None)
+    assert not list(out.glob("*.prof"))
+    startup, warm, first, zoom = [json.loads(line) for line in (out / "spans.jsonl").read_text().splitlines()]
+    assert startup["path"] == "startup" and warm["path"] == "warm"
+    assert "open_partition" in [s["name"] for s in warm["spans"]]
+    assert not first["cprofile"] and first["counters"]["plane_misses"] == 1
+    assert first["counters"]["visibility_bytes"] > 0
+    assert "visibility_bytes" not in zoom["counters"]
+    assert zoom["counters"]["plane_hits"] == 1 and zoom["counters"]["flag_bytes"] == 3 * (6 + 1)
+    assert zoom["counters"]["output_bins"] == 3 * 6
+    assert {"arcae: FLAG", "arcae: FLAG_ROW"} <= {s["name"] for s in zoom["spans"]}
+    summary = profiling.summarise(out)
+    assert "GET /waterfall.bin (hit)" in summary and "GET /waterfall.bin (miss)" in summary
+    assert "self s" in summary and "plane_hits=1" in summary
+
+
+@needs_web
+def test_serve_timings_without_cprofile(chi2_zarr: dict, profile_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    import uvicorn
+
+    pytest.importorskip("httpx2")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
+
+    from surfvis.cli import app
+    from surfvis.web import app as web_app
+    from surfvis.web import profiling, server
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(profiling, "SLOW", 0)
+
+    def run(application: FastAPI, **kwargs: object) -> None:
+        with TestClient(application) as client:
+            assert client.get("/").status_code == 200
+
+    monkeypatch.setattr(server, "run", run)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: run(web_app.app_from_env()))
+    try:
+        for launch in ([], ["--reload"]):
+            out = profile_dir / ("reload" if launch else "direct")
+            args = ["serve", "--data", str(chi2_zarr["zarr"]), "--profile", str(out), "--no-cprofile", *launch]
+            result = CliRunner().invoke(app, args)
+            assert result.exit_code == 0, result.output
+            assert "cProfile calls=0 errors=0" in profiling.summarise(out)
+            assert not list(out.glob("*.prof"))
+    finally:
+        profiling.enable(None)
+
+
+@needs_web
+def test_live_flag_read_waits_for_an_edit_during_formation(tiny_ms: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from surfvis.web import msdata
+
+    ms = tiny_ms["path"]
+    formed, editing, reading = Event(), Event(), Event()
+    form, read = msdata._formed, msdata._baseline_flags
+
+    def pause(*args: object) -> msdata.Waterfall:
+        plane = form(*args)
+        formed.set()
+        assert editing.wait(timeout=10)
+        return plane
+
+    def observe(*args: object) -> np.ndarray:
+        reading.set()
+        return read(*args)
+
+    monkeypatch.setattr(msdata, "_formed", pause)
+    monkeypatch.setattr(msdata, "_baseline_flags", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(msdata.cached_plane, ms, 0, 0, 1, "m000", "m001", "XX", "DATA", cache=msdata.PlaneCache(0))
+        assert formed.wait(timeout=30)
+        with msdata.writing(ms):
+            editing.set()
+            assert not reading.wait(timeout=0.2)
+        future.result(timeout=10)
+        assert reading.is_set()

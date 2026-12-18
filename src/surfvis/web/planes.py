@@ -15,6 +15,7 @@ import numpy as np
 MAX_BINS = 4096
 MAGIC = b"SVWF"
 VERSION = 1
+_COMPONENTS = {"amp": np.abs, "real": np.real, "imag": np.imag}
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,11 @@ def reduce_block(
     f = flags[t0:t1, c0:c1]
     tstep = -(-z.shape[0] // max_t)
     cstep = -(-z.shape[1] // max_c)
+    if tstep == cstep == 1 and quantity in _COMPONENTS:
+        # A one-cell bin always uses its only sample, even when flagged.
+        part = _COMPONENTS[quantity](z)
+        values = np.ascontiguousarray(part, dtype=np.float32)
+        return Block(values, f.astype(np.uint8) * 255, t0, t1, c0, c1, 1, 1)
     zb = _binned(z, tstep, cstep, 0j)
     fb = _binned(f, tstep, cstep, False)
     present = _binned(np.ones(z.shape, bool), tstep, cstep, False)
@@ -107,7 +113,7 @@ def colour_limits(plane: np.ndarray, flags: np.ndarray, quantity: str) -> tuple[
     """Colour range from the whole plane's unflagged, finite values; always finite and ordered."""
     if quantity == "phase":
         return (-math.pi, math.pi)
-    part = {"amp": np.abs, "real": np.real, "imag": np.imag}[quantity](plane)
+    part = _COMPONENTS[quantity](plane)
     v = part[~flags & np.isfinite(part)]
     if v.size == 0:
         return (0.0, 1.0)
@@ -127,7 +133,9 @@ def encode(header: dict, block: Block) -> bytes:
     meta = json.dumps(header, allow_nan=False).encode()
     head = MAGIC + struct.pack("<II", VERSION, len(meta)) + meta
     head += b"\0" * (-len(head) % 4)
-    return head + block.values.astype("<f4").tobytes() + block.flags.astype(np.uint8).tobytes()
+    values = np.ascontiguousarray(block.values, dtype="<f4")
+    flags = np.ascontiguousarray(block.flags, dtype=np.uint8)
+    return b"".join((head, values, flags))
 
 
 def decode(buf: bytes) -> tuple[dict, np.ndarray, np.ndarray]:

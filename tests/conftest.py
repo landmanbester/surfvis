@@ -4,6 +4,10 @@ Everything that touches a Measurement Set needs the heavy extras, so those
 tests skip cleanly on a lightweight install rather than erroring.
 """
 
+from collections.abc import Iterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import pytest
 
 
@@ -21,6 +25,13 @@ needs_web = pytest.mark.skipif(
     not _have("arcae", "casacore", "daskms", "numba", "fastapi", "xarray_ms"),
     reason="needs the [full,web] extras",
 )
+
+
+@pytest.fixture
+def profile_dir() -> Iterator[Path]:
+    """Remove potentially large profile dumps as soon as a test finishes."""
+    with TemporaryDirectory() as directory:
+        yield Path(directory)
 
 
 @pytest.fixture(scope="session")

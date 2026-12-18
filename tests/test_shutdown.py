@@ -33,7 +33,17 @@ if os.environ.get("TEST_NOHUP"):
 real = web.create_app
 
 def create_app(*args, **kwargs):
+    if os.environ.get("TEST_PRELOAD"):
+        import threading
+        started = threading.Event()
+        def blocked(*args: object) -> None:
+            started.set()
+            time.sleep(300)
+        web.msdata._formed = blocked
+        kwargs["preload"] = True
     app = real(*args, **kwargs)
+    if os.environ.get("TEST_PRELOAD"):
+        assert started.wait(timeout=20)
 
     @app.get("/slow")
     def slow():
@@ -103,7 +113,7 @@ def _group(pgid: int) -> list[int]:
 @pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM], ids=["hup", "int", "term"])
 def test_serve_exits_promptly_with_a_request_in_flight(chi2_zarr, tmp_path, sig):
     """A busy request thread does not keep the process alive, whichever signal stops it."""
-    proc, base = _start(chi2_zarr, tmp_path)
+    proc, base = _start(chi2_zarr, tmp_path, TEST_PRELOAD="1")
     try:
         threading.Thread(target=lambda: _swallow(base + "/slow"), daemon=True).start()
         time.sleep(1.0)  # the request is now sleeping in a worker thread

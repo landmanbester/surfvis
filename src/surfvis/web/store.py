@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -13,6 +13,10 @@ import zarr
 from surfvis.web.profiling import timed
 
 Scan = int | Literal["all"]
+
+# Only paths written in this process need a revision. Multiple readers
+# of the same Zarr must all see a completed recompute.
+_REVISIONS: dict[Path, object] = {}
 
 
 @dataclass(frozen=True)
@@ -28,16 +32,39 @@ class Selection:
 class Chi2Store:
     """Lazy reader over the chi-squared zarr hierarchy."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         if not self.path.exists():
             raise FileNotFoundError(f"No chi-squared dataset at {self.path}")
         self._scans = _discover_scans(self.path)
-        # The histogram, panel and every visible waterfall band can reuse
-        # a combined matrix. Never cache a visibility or FLAG here.
-        self._combined = lru_cache(maxsize=8)(self._combine)
+        self._identity = self.path.resolve()
+        self._metadata = self.path / ("zarr.json" if (self.path / "zarr.json").exists() else ".zmetadata")
         if not self._scans:
             raise ValueError(f"{self.path} contains no field*/spw*/scan* groups")
+
+        # A fixed-size LRU smaller than one traversal misses on every scan
+        # on every pass. Keep lazy metadata for this store's scans only.
+        self._groups = lru_cache(maxsize=len(self._scans))(
+            lambda revision, field, spw, scan: _open_group(str(self.path), field, spw, scan)
+        )
+        self._matrices = lru_cache(maxsize=8)(lambda revision, sel: self._combine(sel))
+
+    def _revision(self) -> tuple:
+        """Track completed recomputes by other processes as well as local writes."""
+        # write_cells reconsolidates the root on every successful update.
+        # Unconsolidated v2 stores acquire .zmetadata on their first write.
+        try:
+            stat = self._metadata.stat()
+        except FileNotFoundError:
+            stamp = None
+        else:
+            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        return _REVISIONS.get(self._identity), stamp
+
+    def invalidate(self) -> None:
+        """Discard groups and matrices for all readers after a Zarr write."""
+        # An in-flight reader can finish, but only under its old key.
+        _REVISIONS[self._identity] = object()
 
     @property
     def scans(self) -> list[tuple[int, int, int]]:
@@ -56,13 +83,11 @@ class Chi2Store:
 
     def group(self, field: int, spw: int, scan: int) -> xr.Dataset:
         """Open one (field, spw, scan) group."""
-        return _open_group(str(self.path), field, spw, scan)
+        return self._groups(self._revision(), field, spw, scan)
 
     def matrix(self, sel: Selection) -> "Matrix":
         """The antenna-by-antenna chi-squared/dof matrix of a selection."""
-        if sel.scan == "all":
-            return self._combined(sel)
-        return self._combine(sel)
+        return self._matrices(self._revision(), sel)
 
     def names(self, field: int, spw: int, scan: Scan) -> list[str]:
         """Grid order, preserving the first appearance of each antenna."""
@@ -71,6 +96,7 @@ class Chi2Store:
             return list(dict.fromkeys(name for ds in groups for name in ds.attrs["antenna_names"]))
         return list(self.group(field, spw, scan).attrs["antenna_names"])
 
+    @timed("zarr: matrix miss")
     def _combine(self, sel: Selection) -> "Matrix":
         """Pool raw totals by antenna name. A flagged scan adds no weight."""
         scans = self.scan_numbers(sel.field, sel.spw) if sel.scan == "all" else [sel.scan]
@@ -170,33 +196,33 @@ class Chi2Store:
         # chi2's attrs must survive adding a variable; some xarray versions'
         # append mode has replaced a group's attrs with the dataset's.
         saved = dict(zarr.open_group(str(self.path), mode="r")[key].attrs)
-        if "computed" not in ds:
-            # Through xarray, so the new variable carries its dimension names.
-            coords = {"antenna1": ds["antenna1"].values, "antenna2": ds["antenna2"].values}
-            xr_.Dataset({"computed": (("antenna1", "antenna2"), times)}, coords=coords).to_zarr(
-                str(self.path), group=key, mode="a", consolidated=False
-            )
-            zarr.consolidate_metadata(str(self.path))  # zarr opens groups through it
-        group = zarr.open_group(str(self.path), mode="r+")[key]
-        group.attrs.update({k: v for k, v in saved.items() if k not in group.attrs})
-        c2, cn = np.array(group["chi2"][:]), np.array(group["counts"][:])
-        for k, (p, q) in enumerate(pairs):
-            for a, b in ((p, q), (q, p)):
-                c2[:, a, b] = chi2[:, k]
-                cn[:, a, b] = counts[:, k]
-                times[a, b] = started
-        group["chi2"][:] = c2
-        group["counts"][:] = cn
-        group["computed"][:] = times
-        group.attrs["recomputed_cells"] = int(group.attrs.get("recomputed_cells", 0)) + len(pairs)
-        group.attrs["recomputed_at"] = float(started)
-        if ms is not None:
-            group.attrs["recomputed_ms"] = os.path.abspath(ms)
-        zarr.consolidate_metadata(str(self.path))
-        _open_group.cache_clear()
-        # A concurrent reader of the previous totals may still finish.
-        # Give new requests a fresh cache that reader cannot populate.
-        self._combined = lru_cache(maxsize=8)(self._combine)
+        try:
+            if "computed" not in ds:
+                # Through xarray, so the new variable carries its dimension names.
+                coords = {"antenna1": ds["antenna1"].values, "antenna2": ds["antenna2"].values}
+                xr_.Dataset({"computed": (("antenna1", "antenna2"), times)}, coords=coords).to_zarr(
+                    str(self.path), group=key, mode="a", consolidated=False
+                )
+                zarr.consolidate_metadata(str(self.path))  # zarr opens groups through it
+            group = zarr.open_group(str(self.path), mode="r+")[key]
+            group.attrs.update({k: v for k, v in saved.items() if k not in group.attrs})
+            c2, cn = np.array(group["chi2"][:]), np.array(group["counts"][:])
+            for k, (p, q) in enumerate(pairs):
+                for a, b in ((p, q), (q, p)):
+                    c2[:, a, b] = chi2[:, k]
+                    cn[:, a, b] = counts[:, k]
+                    times[a, b] = started
+            group["chi2"][:] = c2
+            group["counts"][:] = cn
+            group["computed"][:] = times
+            group.attrs["recomputed_cells"] = int(group.attrs.get("recomputed_cells", 0)) + len(pairs)
+            group.attrs["recomputed_at"] = float(started)
+            if ms is not None:
+                group.attrs["recomputed_ms"] = os.path.abspath(ms)
+            zarr.consolidate_metadata(str(self.path))
+        finally:
+            # The arrays may already have changed even if consolidation failed.
+            self.invalidate()
 
     def products(self, field: int, spw: int, scan: Scan) -> list[str]:
         """The products (``XX``, ``I``, ...) a scan has."""
@@ -224,13 +250,16 @@ def _scan_totals(ds: xr.Dataset, k: int) -> tuple[np.ndarray, np.ndarray]:
     whole cube is never in memory (with ``--ntimes 1`` on a long scan it is
     gigabytes).
     """
+    # Only the numbers are consumed. Indexing the Variable avoids slicing
+    # and rebuilding coordinate indexes for each product in every scan.
+    values, weights = ds.variables["chi2"], ds.variables["counts"]
     if "time_bin" not in ds.dims:
-        return ds.chi2.isel(product=k).values, ds.counts.isel(product=k).values
+        return values.isel(product=k).values, weights.isel(product=k).values
     chi2 = counts = 0.0
     for t in range(ds.sizes["time_bin"]):
         idx = {"time_bin": t, "product": k}
-        chi2 = chi2 + ds.chi2.isel(idx).values.sum(axis=0)
-        counts = counts + ds.counts.isel(idx).values.sum(axis=0)
+        chi2 = chi2 + values.isel(idx).values.sum(axis=0)
+        counts = counts + weights.isel(idx).values.sum(axis=0)
     return chi2, counts
 
 
@@ -250,6 +279,18 @@ class Matrix:
     # chi2 recorded it.
     autos: bool | None = None
 
+    @cached_property
+    def ranked_pairs(self) -> list[tuple[str, str]]:
+        """Unique cross-correlations in descending heatmap order, independent of MS row order."""
+        i, j = np.triu_indices(len(self.antenna_names), 1)
+        scores = np.fmax(self.chi2_dof[i, j], self.chi2_dof[j, i])
+        names = self.antenna_names
+        return [
+            tuple(sorted((names[i[k]], names[j[k]])))
+            for k in np.argsort(-scores, kind="stable")
+            if np.isfinite(scores[k])
+        ]
+
     @property
     def finite(self) -> np.ndarray:
         """The non-NaN values, i.e. the antenna pairs that had unflagged data."""
@@ -267,7 +308,6 @@ def _autos(value) -> bool | None:
     return None if value is None else bool(value)
 
 
-@lru_cache(maxsize=32)
 @timed("zarr: open group")
 def _open_group(path: str, field: int, spw: int, scan: int) -> xr.Dataset:
     # chunks=None reads eagerly into numpy. Without it xarray returns
@@ -275,9 +315,14 @@ def _open_group(path: str, field: int, spw: int, scan: int) -> xr.Dataset:
     # extra for no benefit -- a single chunk's matrix is a few hundred KB and
     # every consumer here calls .values immediately. cache=False keeps xarray
     # from holding a whole variable in memory once any slice of it is read.
-    return xr.open_dataset(path, engine="zarr", group=f"field{field}/spw{spw}/scan{scan}", chunks=None, cache=False)
+    # Each scan needs only its own metadata. Opening the consolidated
+    # root per dataset can retain N copies of the entire observation.
+    return xr.open_dataset(
+        path, engine="zarr", group=f"field{field}/spw{spw}/scan{scan}", chunks=None, cache=False, consolidated=False
+    )
 
 
+@timed("zarr: discover scans")
 def _discover_scans(path: Path) -> list[tuple[int, int, int]]:
     """Walk the zarr hierarchy for field*/spw*/scan* groups."""
     root = zarr.open_group(str(path), mode="r")

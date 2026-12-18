@@ -168,3 +168,17 @@ def test_late_recompute_redraw_keeps_new_product(page: pw.Page) -> None:
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     assert "YY" in page.locator("#heatmap h2").text_content()
     assert "c=YY" in page.locator("#grid-data").text_content()
+
+
+@needs_web
+def test_overview_reads_ahead_without_changing_reference(page: pw.Page) -> None:
+    held = []
+    page.route("**/waterfall.bin?*&band=1", lambda route: held.append(route))
+    with page.expect_response("**/waterfall.bin?*&band=2") as response:
+        page.locator(PANEL_SCAN).select_option("all")
+    assert response.value.ok
+    # The first request is held while the second finishes.
+    assert page.locator(".wf-scale").text_content() == ""
+    held[0].continue_()
+    page.locator('.wf-progress:has-text("2/2")').wait_for()
+    assert page.locator(".wf-scale").text_content() == "Scale from scan 1"

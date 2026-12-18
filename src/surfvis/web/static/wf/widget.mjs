@@ -4,7 +4,7 @@ import { decode } from "./format.mjs";
 import { LUTS } from "./luts.mjs";
 import { paint } from "./colormap.mjs";
 import { View, niceTicks, wheelFactor } from "./view.mjs";
-import { layoutBands, visibleBands, bandAt, sample, overviewScale } from "./bands.mjs";
+import { layoutBands, visibleBands, readBands, bandAt, sample, overviewScale } from "./bands.mjs";
 
 const MARGIN = { left: 76, right: 78, top: 8, bottom: 40 };
 const REFINE_MS = 150;
@@ -81,6 +81,7 @@ export async function mount(root) {
   async function fetchBlock(band, params, signal) {
     const args = new URLSearchParams(params);
     if (overview || band.scan !== reference) args.set("band", band.scan);
+    const start = performance.now();
     const res = await fetch(root.dataset.src + "&" + args, { signal });
     if (!res.ok) {
       let detail = "HTTP " + res.status;
@@ -89,7 +90,18 @@ export async function mount(root) {
       } catch (_) {}
       throw new Error(detail);
     }
-    const block = decode(await res.arrayBuffer());
+    const headers = performance.now();
+    const buffer = await res.arrayBuffer();
+    const received = performance.now();
+    const block = decode(buffer);
+    const server = res.headers.get("Server-Timing")?.match(/\btotal;dur=([\d.]+)/);
+    if (server) {
+      const decoded = performance.now();
+      block.timing = {
+        scan: band.scan, bytes: buffer.byteLength, transfer: Number(res.headers.get("Content-Length")), server: Number(server[1]),
+        toHeaders: headers - start, body: received - headers, decode: decoded - received, decoded,
+      };
+    }
     const h = block.header;
     if (h.scan !== band.scan || h.ntime !== band.times.length || h.nchan !== view.nchan) {
       throw new Error("Scan grid changed. Reload the page.");
@@ -264,8 +276,7 @@ export async function mount(root) {
     errors.hidden = !errors.textContent;
   }
 
-  // One outstanding read per panel. Aborting the batch discards its queue,
-  // even if a native MS read was already running on the server.
+  // A new viewport cancels outstanding requests and drops the remaining queue.
   async function refine(force = false) {
     if (life.signal.aborted) return;
     const req = view.request(rect(), window.devicePixelRatio || 1);
@@ -275,7 +286,8 @@ export async function mount(root) {
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
-    const jobs = visibleBands(bands, req, reference);
+    const jobs = visibleBands(bands, req, reference, Number(root.dataset.overviewBins));
+    const started = performance.now();
     for (const band of bands) {
       // Invalidate the pixels AND the signature before starting a post-edit
       // read. A pan or reset may cancel that read and return to this window.
@@ -289,14 +301,15 @@ export async function mount(root) {
       draw();
     }
     if (ready && !overview) plot.classList.add("refining");
-    for (const { band, params } of jobs) {
+    const missing = jobs.filter(({ band, params }) => band.params !== JSON.stringify(params));
+    const limit = Number(root.dataset.scanConcurrency) || 1;
+    let completed = 0;
+    report(jobs, missing[0]?.band);
+    for await (const { band, params, block, error } of readBands(missing, limit, signal, fetchBlock)) {
       if (signal.aborted || !root.isConnected) return;
-      const signature = JSON.stringify(params);
-      if (signature === band.params) continue;
-      report(jobs, band);
+      const rendering = performance.now();
       try {
-        const block = await fetchBlock(band, params, signal);
-        if (signal.aborted || !root.isConnected) return;
+        if (error) throw error;
         const h = block.header;
         if (!automatic) {
           automatic = overview ? overviewScale(overviewScales, query, h) : h;
@@ -308,7 +321,7 @@ export async function mount(root) {
         }
         band.block = block;
         band.error = null;
-        band.params = signature;
+        band.params = JSON.stringify(params);
         repaint(band);
         if (!overview) {
           if (flagbar) flagbar.inert = false;
@@ -336,8 +349,15 @@ export async function mount(root) {
         band.block = band.image = band.params = null;
         band.error = err.message;
       }
+      report(jobs, missing[++completed]?.band);
       draw();
+      if (band.block?.timing) {
+        const { decoded, ...stats } = band.block.timing;
+        const now = performance.now();
+        console.debug("[surfvis] waterfall (ms)", { ...stats, waitForOrder: rendering - decoded, render: now - rendering, elapsed: now - started });
+      }
     }
+    if (signal.aborted || !root.isConnected) return;
     report(jobs);
     plot.classList.remove("refining", "loading");
     if (ready || signal.aborted) return;

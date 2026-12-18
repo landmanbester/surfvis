@@ -183,28 +183,96 @@ Useful flags:
 | `--host` | `127.0.0.1` | Use `0.0.0.0` in a container, or to accept remote connections. |
 | `--port` | `8000` | Change if the port is taken. |
 | `--cache-gib` | `0.5` | Waterfall plane cache limit in GiB per server. Fractional sizes work. Use `0` to disable it. |
+| `--batch-baselines` | `32` | Maximum baselines per scan read, including the one you clicked. Set to `1` to turn off batching. |
+| `--scan-concurrency` | `2` | Scans to request together in the overview and maximum simultaneous cache misses being read across sessions. Range 1–6. |
+| `--overview-bins` | `0` | Target total bins across visible scans on a slow link. Zero uses screen resolution. |
+| `--preload` | off | Start reading one batch of high χ² baselines per scan when the server starts. |
 | `--allow-flagging` | off | Let the browser write FLAG (see below). |
 | `--reload` | off | Development only. |
-| `--profile DIR` | off | Time every request: a per-step breakdown is printed, appended to `DIR/spans.jsonl` and sent as a `Server-Timing` header (the browser's network panel shows it). Requests over a second also leave a cProfile dump in `DIR`. `python -m surfvis.web.profiling DIR` totals the steps. |
+| `--profile DIR` | off | Record startup, scan warm-up and request timings in `DIR/spans.jsonl`. The browser receives `Server-Timing` headers. Slow requests can also leave Python call profiles. |
+| `--no-cprofile` | off | Skip Python call tracing during profiling for more representative timings. |
 
-For a large observation on a machine with plenty of RAM, try a 64 GiB cache
-to keep more scans available while zooming or switching baselines.
+### Faster baseline comparisons
+
+Many Measurement Sets store thousands of rows in a tile. Reading one
+baseline can then cost nearly as much as reading dozens together. On a
+cache miss, the canvas requests the clicked baseline and the server also
+reads uncached pairs with the highest χ²/dof in the upper heatmap. They
+share one read per column. Changing the flag source or zooming reuses
+these planes and reads the flags afresh.
+
+For a large observation on a server with ample RAM, try
 
 ```bash
-surfvis serve --data /data/chi2.zarr --cache-gib 64
+surfvis serve --data /data/chi2.zarr --cache-gib 32 \
+    --batch-baselines 160 --scan-concurrency 2 --preload
 ```
 
-The cache grows on demand and is shared across browser sessions. It keeps
-full-resolution waterfall planes and evicts the least recently used first.
-Allow extra memory for the MS index, active requests and other processes.
-Zooming still requests a fresh view and reads current flags. A larger cache
-helps repeat visits once the planes have been read.
+`--preload` makes a single background pass using the **all-scans**
+ranking for the first field, spectral window and first common product,
+with the original heatmap recipe. Waterfall requests take priority. A scan
+read already in progress finishes, then the preloader waits until the
+waterfall has been idle for two seconds.
+It can take minutes and uses disk bandwidth. Leave it off to load only
+scans you visit. For storage that slows down with simultaneous reads,
+try `--scan-concurrency 1`.
+
+Over a slow SSH connection, add `--overview-bins 100000`. The browser
+reduces time and frequency resolution when several scans are visible.
+Amplitude bins keep peaks, and the hover readout shows the bin size.
+Zoom into one scan or open it to restore screen resolution. The setting
+leaves the underlying data and flagging coordinates unchanged. Waterfall
+blocks also use lossless gzip when the client supports it and it saves bytes.
+
+The cache grows on demand and is shared across sessions. It discards
+unused prefetched planes before evicting the least recently viewed ones.
+Allow roughly 9 bytes per time slot per channel per baseline per product,
+plus coordinates and row indices. For example, 160 baselines over 24 scans
+of 225 slots × 1024 channels take about 7.5 GiB for one product.
+The server reduces the batch size to fit the cache across scans and
+protects previously viewed planes from speculative reads. Preloading
+skips a scan if even one plane exceeds its share of the budget.
+`--cache-gib 0` disables retention, batching and startup preload.
+The cache limit covers retained planes only. Leave extra RAM for column
+buffers, active requests, the MS index and storage manager caches.
 
 `--host 127.0.0.1` means nothing outside the machine can reach it. That is the
 right default; to view it from your laptop, forward the port rather than
 binding to `0.0.0.0` on a public interface. **The server has no
 authentication**: on `0.0.0.0`, anyone who can reach the port can browse the
 Measurement Set.
+
+### Measuring all-scan loading
+
+Use a fresh directory for each run. Keep the cache size and baseline fixed
+when comparing runs.
+
+```bash
+surfvis serve --data /data/chi2.zarr --cache-gib 64 --profile /data/tmp/surfvis-run1 --no-cprofile
+```
+
+Select **All scans**, click one baseline and wait for every band to load.
+Select a single scan in the waterfall, then return to all scans. Repeat
+with another baseline. In a second shell, run
+
+```bash
+python -m surfvis.web.profiling /data/tmp/surfvis-run1
+```
+
+Compare `/waterfall.bin (miss)` with `(hit)`. Hits reuse the complex data
+and still read the selected flags. `baselines_read` counts pairs in column
+reads, `prefetched_planes` counts speculative insertions and `prefetch_hits`
+counts first uses. Compare `block_bytes` with `transfer_bytes` for waterfall
+payloads before and after compression. `flag_bytes` counts the FLAG and
+FLAG_ROW arrays returned by arcae. `TASK preload` records startup reads separately. Concurrent
+durations can overlap. Use the browser's last `elapsed` measurement for
+wall time across the whole viewport. Check `plane_evictions` and
+`plane_bypasses` if a repeat visit misses. The slowest steps by
+`self s` exclude time in nested steps. The browser console's debug
+messages tagged `[surfvis]` show how long each band took to receive,
+decode and draw. Leave out `--no-cprofile` for a second run if a slow
+Python step needs investigation. The logs include query strings, which
+can contain local paths.
 
 ### Running where the data lives
 

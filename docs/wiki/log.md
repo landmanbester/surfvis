@@ -2,11 +2,23 @@
 type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
-timestamp: 2026-12-17
-last_verified_commit: 2a68dd0
+timestamp: 2026-12-18
+last_verified_commit: 32438ab
 ---
 
 # Wiki changelog
+
+## 2026-12-18 — Remote waterfalls (verified at `32438ab`)
+
+Updated [web-app.md](web-app.md) for optional overview bin limits, compressed blocks, windowed live flag reads, reader and writer coordination, preload priority and profiling.
+
+## 2026-12-17 — Waterfall batches (verified at `c51f826`)
+
+Updated [web-app.md](web-app.md) with χ²-ranked prefetching, the shared cache and concurrency limits, optional startup preload, ordered browser requests and profiling counters.
+
+## 2026-12-17 — All-scan loading and profiling (verified at `50002e0`)
+
+- Updated [the web app](web-app.md) for lazy scan metadata, cached baseline row indices, cache invalidation after recomputes, live flag reads during edits and profiling in the server and browser.
 
 ## 2026-12-17 — Scan navigation and recomputation (verified at `2a68dd0`)
 

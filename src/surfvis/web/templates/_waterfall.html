@@ -90,12 +90,12 @@
     {% for problem in problems %}<li>{{ problem }}</li>{% endfor %}
   </ul>
   {% else %}
-  <div class="wf" data-src="/waterfall.bin?{{ query }}"
+  <div class="wf" data-scan-concurrency="{{ scan_concurrency }}" data-overview-bins="{{ overview_bins }}" data-src="/waterfall.bin?{{ query }}"
        data-module="/static/wf/widget.mjs?v={{ static_version }}"
        {% if flagging %}data-flag="{{ flag_context|tojson|forceescape }}" data-names="{{ [name1, name2]|tojson|forceescape }}"{% endif %}>
     <script type="application/json" class="wf-layout">{{ layout|tojson }}</script>
     {% if overview %}
-    <div class="wf-overview">Read only · gaps between scans compressed · click a scan to open it
+    <div class="wf-overview">Read only · gaps between scans compressed · click a scan to open it{% if overview_bins %} · reduced bandwidth ({{ overview_bins }} bins across scans){% endif %}
       <span class="wf-progress" role="status"></span>
       <span class="wf-scale"></span>
     </div>
