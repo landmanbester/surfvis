@@ -97,3 +97,18 @@ test("aborted viewport discards in-flight responses and queued bands", async () 
   assert.equal((await first).done, true);
   assert.deepEqual(started, [7, 2]);
 });
+
+test("remote overview bin budget keeps every scan and restores a zoomed scan", () => {
+  const many = layoutBands(Array.from({ length: 24 }, (_, scan) => ({scan, times: Array(225)})));
+  const req = { t0: 0, t1: 5400, c0: 0, c1: 1024, max_t: 792, max_c: 1565 };
+  const jobs = visibleBands(many, req, 3, 100000);
+  assert.equal(jobs.length, 24);
+  assert.equal(jobs[0].band.scan, 3);
+  assert.ok(jobs.every(j => j.params.max_t > 0 && j.params.max_c > 0));
+  assert.ok(jobs.reduce((n, j) => n + j.params.max_t * j.params.max_c, 0) <= 100000);
+  const narrow = visibleBands(many, {...req, c1: 1}, 0, 50);
+  assert.ok(narrow.reduce((n, j) => n + j.params.max_t * j.params.max_c, 0) <= 50);
+  const zoom = {...req, t1: 225};
+  assert.deepEqual(visibleBands(many, zoom, 0, 100000), visibleBands(many, zoom, 0));
+  assert.deepEqual(visibleBands(many, req, 0, 0), visibleBands(many, req, 0));
+});

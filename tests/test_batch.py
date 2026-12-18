@@ -164,8 +164,10 @@ def test_overlapping_requests_share_batch(tiny_ms: dict, monkeypatch: pytest.Mon
 def test_preload_cli_and_reload(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
+    pytest.importorskip("httpx2")
     import uvicorn
     from fastapi import FastAPI
+    from fastapi.testclient import TestClient
     from typer.testing import CliRunner
 
     from surfvis.cli import app
@@ -184,17 +186,25 @@ def test_preload_cli_and_reload(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch
         assert cache.scan_concurrency == 3 and cache.batch_baselines == 2
         assert not cache._entries and len(cache._pending) == 4
         assert {recipe.scan for recipe, pair in cache._pending} == {1, 2}
+        with TestClient(application) as client:
+            panel = client.get("/waterfall?field=0&spw=0&scan=all&c=XX&p=0&q=1")
+            assert 'data-overview-bins="12345"' in panel.text
         checked.append(True)
 
     monkeypatch.setattr(server, "run", inspect)
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: inspect(web_app.app_from_env()))
-    args = ["serve", "--data", str(chi2_zarr["zarr"])]
+    args = ["serve", "--data", str(chi2_zarr["zarr"]), "--overview-bins", "12345"]
     runner = CliRunner()
     for more in ([], ["--reload"]):
         result = runner.invoke(app, [*args, "--preload", "--batch-baselines", "2", "--scan-concurrency", "3", *more])
         assert result.exit_code == 0, result.exception
     assert len(checked) == 2
-    for bad in (["--batch-baselines", "0"], ["--scan-concurrency", "0"], ["--scan-concurrency", "7"]):
+    for bad in (
+        ["--overview-bins", "-1"],
+        ["--batch-baselines", "0"],
+        ["--scan-concurrency", "0"],
+        ["--scan-concurrency", "7"],
+    ):
         assert runner.invoke(app, args + bad).exit_code == 2
 
 
@@ -374,3 +384,228 @@ def test_disconnected_request_skips_queued_scan(chi2_zarr: dict, monkeypatch: py
             disconnected.set()
         assert future.result(timeout=10).status_code == 499
     assert not calls
+
+
+@needs_web
+def test_live_readers_share_access_but_exclude_writes(tiny_ms: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    from surfvis.web import msdata
+
+    ms = tiny_ms["path"]
+    cache = msdata.PlaneCache(1024**2)
+    real = msdata._baseline_flags
+    first, second, release, writer = Event(), Event(), Event(), Event()
+
+    def slow(path: str, wf: msdata.Waterfall, *args: object) -> np.ndarray:
+        (first if wf.scan == 1 else second).set()
+        assert release.wait(timeout=10)
+        return real(path, wf, *args)
+
+    def read(scan: int) -> msdata.Waterfall:
+        return msdata.cached_plane(ms, 0, 0, scan, "m000", "m001", "XX", "DATA", cache=cache)
+
+    def write() -> None:
+        with msdata.writing(ms):
+            writer.set()
+
+    read(1)
+    read(2)
+    monkeypatch.setattr(msdata, "_baseline_flags", slow)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            one = pool.submit(read, 1)
+            assert first.wait(5)
+            two = pool.submit(read, 2)
+            assert second.wait(2)
+            edit = pool.submit(write)
+            assert not writer.wait(0.15)
+        finally:
+            release.set()
+        one.result(timeout=5)
+        two.result(timeout=5)
+        edit.result(timeout=5)
+        assert writer.is_set()
+
+
+@needs_web
+@pytest.mark.parametrize("stage", ["before_admission", "during_read"])
+def test_preload_yields_to_live_flag_read(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web import msdata
+    from surfvis.web.app import create_app
+
+    started, reading, release, background = Event(), Event(), Event(), Event()
+    form, flags = msdata._formed, msdata._baseline_flags
+
+    original = msdata.cached_plane
+
+    def intercept(*args: object, **kwargs: object) -> msdata.Waterfall:
+        if stage == "before_admission" and kwargs.get("preload") and args[3] == 1:
+            started.set()
+            assert reading.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    def observe(*args: object) -> list[msdata.Waterfall]:
+        if args[3] == 1 and stage == "during_read":
+            started.set()
+            assert reading.wait(timeout=10)
+        elif started.is_set() and reading.is_set():
+            background.set()
+        return form(*args)
+
+    def hold(*args: object) -> np.ndarray:
+        reading.set()
+        assert release.wait(timeout=10)
+        return flags(*args)
+
+    monkeypatch.setattr(msdata, "cached_plane", intercept)
+    monkeypatch.setattr(msdata, "_formed", observe)
+    monkeypatch.setattr(msdata, "_baseline_flags", hold)
+    app = create_app(chi2_zarr["zarr"], preload=True, warm=False, scan_concurrency=2, batch_baselines=1)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert started.wait(10)
+            request = pool.submit(client.get, "/waterfall.bin?field=0&spw=0&scan=2&c=XX&p=0&q=1")
+            assert reading.wait(10)
+            assert not background.wait(0.5)
+        finally:
+            release.set()
+        assert request.result(timeout=5).status_code == 200
+        app.state.preloader.join(timeout=10)
+        assert background.is_set() and not app.state.preloader.is_alive()
+
+
+@needs_web
+def test_compressed_waterfall_and_projected_flags(chi2_zarr: dict, profile_dir: Path) -> None:
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web import profiling
+    from surfvis.web.app import create_app
+
+    try:
+        with TestClient(create_app(chi2_zarr["zarr"], warm=False, profile=profile_dir, cprofile=False)) as client:
+            url = "/waterfall.bin?field=0&spw=0&scan=1&c=XX&p=0&q=1"
+            raw = client.get(url, headers={"Accept-Encoding": "gzip;q=0"})
+            packed = client.get(url, headers={"Accept-Encoding": "gzip"})
+            assert raw.status_code == packed.status_code == 200
+            assert "content-encoding" not in raw.headers and packed.headers["content-encoding"] == "gzip"
+            assert raw.content == packed.content and int(packed.headers["content-length"]) < len(raw.content)
+    finally:
+        profiling.enable(None)
+    record = json.loads((profile_dir / "spans.jsonl").read_text().splitlines()[-1])
+    assert record["counters"]["flag_bytes"] == 12 * (32 + 1)
+    assert record["counters"]["response_bytes"] < record["counters"]["block_bytes"]
+
+
+@needs_web
+def test_zoom_cancelled_while_waiting_for_flag_writer(tiny_ms: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from surfvis.web import msdata
+
+    ms = tiny_ms["path"]
+    cache = msdata.PlaneCache(1024**2)
+    bare = msdata.cached_plane(ms, 0, 0, 1, "m000", "m001", "XX", "DATA", cache=cache, flagversion=msdata.NO_FLAGS)
+    waiting, cancelled = Event(), Event()
+    reading = msdata._FLAG_READERS.reading
+
+    @contextmanager
+    def observe() -> Iterator[None]:
+        waiting.set()
+        with reading():
+            yield
+
+    def check() -> None:
+        if cancelled.is_set():
+            raise InterruptedError
+
+    monkeypatch.setattr(msdata._FLAG_READERS, "reading", observe)
+    monkeypatch.setattr(msdata, "_baseline_flags", lambda *a: pytest.fail("abandoned FLAG read"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with msdata.writing(ms):
+            request = pool.submit(cache.overlay, ms, bare, "", check)
+            assert waiting.wait(5)
+            cancelled.set()
+        with pytest.raises(InterruptedError):
+            request.result(timeout=5)
+    with msdata.writing(ms):
+        assert cache._flag_slots.acquire(blocking=False)
+        cache._flag_slots.release()
+
+
+@needs_web
+def test_png_uses_server_flag_slots(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web.app import create_app
+
+    app = create_app(chi2_zarr["zarr"], warm=False, scan_concurrency=1)
+    slots = app.state.plane_cache._flag_slots
+    acquire = slots.acquire
+    queued = Event()
+
+    def track() -> bool:
+        queued.set()
+        return acquire()
+
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        with slots:
+            monkeypatch.setattr(slots, "acquire", track)
+            result = pool.submit(client.get, "/waterfall.png?field=0&spw=0&scan=1&c=XX&p=0&q=1")
+            assert queued.wait(3)
+            assert not result.done()
+        assert result.result(timeout=10).status_code == 200
+
+
+@needs_web
+def test_first_colour_scale_wins(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web import msdata, planes
+    from surfvis.web.app import create_app
+
+    msdata.invalidate(chi2_zarr["ms"]["path"])
+    computing, release = Event(), Event()
+
+    def limits(*args: object) -> tuple[float, float]:
+        if not computing.is_set():
+            computing.set()
+            assert release.wait(10)
+            return (0.0, 3.0)
+        return (0.0, 2.0)
+
+    url = "/waterfall.bin?field=0&spw=0&scan=1&c=XX&p=0&q=1"
+    monkeypatch.setattr(planes, "colour_limits", limits)
+    with TestClient(create_app(chi2_zarr["zarr"], warm=False)) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            slower = pool.submit(client.get, url)
+            assert computing.wait(5)
+            assert planes.decode(client.get(url).content)[0]["vmax"] == 2.0
+        finally:
+            release.set()
+        assert planes.decode(slower.result(timeout=5).content)[0]["vmax"] == 2.0
+    msdata.invalidate(chi2_zarr["ms"]["path"])
+
+
+@needs_web
+def test_live_scale_read_errors_are_404(chi2_zarr: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("httpx2")
+    from fastapi.testclient import TestClient
+
+    from surfvis.web import msdata
+    from surfvis.web.app import create_app
+
+    msdata.invalidate(chi2_zarr["ms"]["path"])
+
+    def missing(*args: object) -> None:
+        raise FileNotFoundError("missing flags")
+
+    monkeypatch.setattr(msdata, "_baseline_flags", missing)
+    with TestClient(create_app(chi2_zarr["zarr"], warm=False)) as client:
+        for suffix in ("", "&flagversion=%3Cnone%3E"):
+            result = client.get("/waterfall.bin?field=0&spw=0&scan=1&c=XX&p=0&q=1" + suffix)
+            assert result.status_code == 404 and "missing flags" in result.json()["detail"]

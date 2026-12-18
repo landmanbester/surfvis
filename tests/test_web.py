@@ -856,7 +856,8 @@ def test_profile_reports_where_a_request_spent_its_time(chi2_zarr, profile_dir, 
 
     startup, record = [json.loads(line) for line in (out / "spans.jsonl").read_text().splitlines()]
     assert startup["path"] == "startup" and startup["method"] == "TASK"
-    assert record["cprofile"] and record["counters"]["response_bytes"] == len(r.content)
+    assert record["cprofile"] and record["counters"]["response_bytes"] == int(r.headers["content-length"])
+    assert record["counters"]["block_bytes"] == len(r.content)
     names = [s["name"] for s in record["spans"]]
     assert record["path"] == "/waterfall.bin" and record["status"] == 200
     assert "cached_plane: miss" in names and "read flags" in names

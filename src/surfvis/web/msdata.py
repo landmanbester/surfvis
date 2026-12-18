@@ -29,9 +29,9 @@ import os
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
@@ -74,6 +74,37 @@ _GENERATIONS: dict[str, int] = {}
 # ``_open``, so a request never mistakes a half-done write of ours for
 # someone else's.
 _WRITE_LOCK = threading.Lock()
+
+
+class _FlagReaders:
+    """Admit concurrent overlays while keeping FLAG and FLAG_ROW atomic with writes.
+
+    A writer holds _WRITE_LOCK while draining existing readers, so no new
+    reader can jump the queue. Leaving a read never needs that lock.
+    """
+
+    def __init__(self) -> None:
+        self._done = threading.Condition()
+        self._active = 0
+
+    @contextmanager
+    def reading(self) -> Iterator[None]:
+        with span("flag writer wait"), _WRITE_LOCK, self._done:
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._done:
+                self._active -= 1
+                if not self._active:
+                    self._done.notify_all()
+
+    def drain(self) -> None:
+        with self._done:
+            self._done.wait_for(lambda: not self._active)
+
+
+_FLAG_READERS = _FlagReaders()
 
 
 class _Coalescer:
@@ -353,6 +384,7 @@ def writing(ms: str):
     ``_open`` to notice.
     """
     with _WRITE_LOCK:
+        _FLAG_READERS.drain()
         current = _FINGERPRINTS.get(ms) == _fingerprint(ms)
         try:
             yield
@@ -780,6 +812,7 @@ def _baseline_flags(
     ms: str,
     wf: Waterfall,
     version: str = "",
+    window: tuple[slice, slice] = (slice(None), slice(None)),
 ) -> np.ndarray:
     """One baseline's flags, live or from a saved flag version, on the partition's time grid.
 
@@ -798,11 +831,19 @@ def _baseline_flags(
     if version and version not in flag_versions(ms):
         raise KeyError(f"No flag version {version!r} for {ms}. Have: {flag_versions(ms)}")
 
-    column = wf.rows
+    times, channels = window
+    column = wf.rows[times]
     present = column >= 0
     rows = column[present]  # writable copy, as arcae requires
-    flipped = None if wf.flipped is None else wf.flipped[present]
+    flipped = None if wf.flipped is None else wf.flipped[times][present]
     corr_idx = list(wf.flag_corrs)
+    if not rows.size:
+        return np.ones((*wf.flags[window].shape, len(corr_idx)), dtype=bool)
+    # A reversed row can require a partner outside the selected cross-hands.
+    # In that case read all hands and permute before selecting as usual.
+    reverse = flipped is not None and flipped.any()
+    project = not reverse and len(corr_idx) < len(wf.labels)
+    index = (rows, channels, corr_idx) if project else (rows, channels)
 
     path = f"{ms.rstrip('/')}.flagversions/flags.{version}" if version else ms
     with span("arcae: open flags"):
@@ -810,16 +851,19 @@ def _baseline_flags(
     try:
         # arcae returns boolean columns as uint8.
         with span("arcae: FLAG"):
-            flags = np.array(table.getcol("FLAG", index=(rows,)), dtype=bool)
+            flags = np.asarray(table.getcol("FLAG", index=index), dtype=bool)
         with span("arcae: FLAG_ROW"):
             flag_row = np.asarray(table.getcol("FLAG_ROW", index=(rows,)), dtype=bool)
         profiling.count("flag_bytes", flags.nbytes + flag_row.nbytes)
     finally:
         with span("arcae: close flags"):
             table.close()
-    if flipped is not None and flipped.any():
+    if reverse:
+        flags = flags.copy()
         flags[flipped] = flags[flipped][..., reversed_correlations(list(wf.labels))]
-    flags = flags[..., corr_idx] | flag_row[:, None, None]
+    if not project:
+        flags = flags[..., corr_idx]
+    flags = flags | flag_row[:, None, None]
 
     out = np.ones((column.size, flags.shape[1], len(corr_idx)), dtype=bool)
     out[present] = flags
@@ -897,6 +941,8 @@ def waterfall(
     model: str = "",
     gtable: str = "",
     flagversion: str = "",
+    *,
+    cache: "PlaneCache | None" = None,
 ) -> Waterfall:
     """Read one baseline's waterfall for a whole scan.
 
@@ -922,6 +968,7 @@ def waterfall(
         gtable: Optional QuartiCal gain term to correct by.
         flagversion: Optional CASA flag version to overlay instead of FLAG, or
             :data:`NO_FLAGS` for none.
+        cache: Share this server’s flag read limit with the canvas.
 
     Returns:
         A :class:`Waterfall`.
@@ -932,7 +979,10 @@ def waterfall(
     """
     if quantity not in QUANTITIES:
         raise ValueError(f"quantity must be one of {QUANTITIES}, got {quantity!r}")
-    wf = _with_flags(ms, _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable)[0], flagversion)
+    if cache is None:
+        cache = _cached_plane
+    bare = _formed(ms, field, spw, scan, name1, name2, product, column, model, gtable)[0]
+    wf = cache.overlay(ms, bare, flagversion, None)
     return replace(wf, values=_quantity(wf.plane, quantity), quantity=quantity, rect=rect)
 
 
@@ -1155,21 +1205,30 @@ def product_correlations(ms: str, field: int, spw: int, scan: int, product: str,
     return [labels_.index(c) for c in products.needed([product], labels_, full_jones=full)]
 
 
-def _with_flags(ms: str, wf: Waterfall, flagversion: str = "") -> Waterfall:
+def _with_flags(
+    ms: str,
+    wf: Waterfall,
+    flagversion: str,
+    window: tuple[slice, slice] | None,
+    check_active: Callable[[], None] | None,
+) -> Waterfall:
     """``wf`` with FLAG (or a flag version) as it is on disk now added to its flags.
 
-    :data:`NO_FLAGS` adds none: only the flags the data implies (gaps, gains) remain.
+    The caller skips this step entirely for :data:`NO_FLAGS`.
     """
-    if flagversion == NO_FLAGS:
-        return wf
-    if flagversion:
-        flags = _baseline_flags(ms, wf, flagversion)
-    else:
-        # An edit can start during plane formation. Read FLAG and FLAG_ROW
-        # together, after any in-progress write or rollback has finished.
-        with span("live flags"), _WRITE_LOCK:
-            flags = _baseline_flags(ms, wf)
-    return replace(wf, flags=wf.flags | flags.any(axis=-1))
+    # Live FLAG and FLAG_ROW must come from the same side of any edit.
+    # Recheck cancellation after both the slot and the writer wait.
+    with nullcontext() if flagversion else _FLAG_READERS.reading():
+        if check_active:
+            check_active()
+        with nullcontext() if flagversion else span("live flags"):
+            flags = _baseline_flags(ms, wf, flagversion, window or (slice(None), slice(None)))
+    if window is None:
+        return replace(wf, flags=wf.flags | flags.any(axis=-1))
+    # Keep absolute indices for reduce_block and mask everything we did not read.
+    mask = np.ones_like(wf.flags)
+    mask[window] = wf.flags[window] | flags.any(axis=-1)
+    return replace(wf, flags=mask)
 
 
 def cached_plane(
@@ -1217,7 +1276,8 @@ def cached_plane(
     pair = (name1, name2)
     entry = cache.get(recipe, pair, ranked_pairs, scan_count, preload, check_active)
     limits = _LIMITS.setdefault((recipe, pair), {})
-    return replace(_with_flags(ms, entry, flagversion), limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}")
+    entry = cache.overlay(ms, entry, flagversion, check_active)
+    return replace(entry, limits=limits, data_stamp=f"{stamp[0]}/{stamp[1]}")
 
 
 # Colour limits per plane (cached_plane's key plus the data's stamp), kept
@@ -1246,6 +1306,25 @@ class PlaneCache:
         self._lock = threading.Lock()
         self._loading = _Coalescer()
         self._readers = threading.BoundedSemaphore(scan_concurrency)
+        self._flag_slots = threading.BoundedSemaphore(scan_concurrency)
+
+    def overlay(
+        self,
+        ms: str,
+        entry: Waterfall,
+        version: str,
+        check_active: Callable[[], None] | None,
+        window: tuple[slice, slice] | None = None,
+    ) -> Waterfall:
+        """Read fresh flags with an independent concurrency limit, outside the plane cache."""
+        if version == NO_FLAGS:
+            return entry
+        with span("flag read slot"):
+            self._flag_slots.acquire()
+        try:
+            return _with_flags(ms, entry, version, window, check_active)
+        finally:
+            self._flag_slots.release()
 
     def cache_clear(self) -> None:
         with self._lock:
@@ -1350,15 +1429,15 @@ class PlaneCache:
             if hit is not None:
                 profiling.count("plane_hits")
                 return hit
-            profiling.count("plane_misses")
             with span("scan read slot"):
                 waited = not self._readers.acquire(blocking=False)
                 if waited:
                     self._readers.acquire()
             try:
-                if waited and check_active:
-                    check_active()
                 batch = self._batch(recipe, pair, ranked_pairs, scan_count, preload)
+                if check_active and (waited or preload):
+                    check_active()
+                profiling.count("plane_misses")
                 with span("cached_plane: miss"):
                     planes = _formed(
                         recipe.ms,

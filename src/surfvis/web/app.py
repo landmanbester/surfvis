@@ -1,10 +1,13 @@
 """FastAPI application wiring the chi-squared store to waterfall plots."""
 
+import gzip
 import hashlib
 import os
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlencode
@@ -33,7 +36,71 @@ ENV_CPROFILE = "SURFVIS_SERVE_CPROFILE"
 ENV_CACHE_BYTES = "SURFVIS_SERVE_CACHE_BYTES"
 ENV_BATCH = "SURFVIS_SERVE_BATCH_BASELINES"
 ENV_CONCURRENCY = "SURFVIS_SERVE_SCAN_CONCURRENCY"
+ENV_OVERVIEW_BINS = "SURFVIS_SERVE_OVERVIEW_BINS"
 ENV_PRELOAD = "SURFVIS_SERVE_PRELOAD"
+
+
+class _PreloadDeferredError(Exception):
+    """Retry outside the recipe lock and scan slot once the viewer is idle."""
+
+
+class _PreloadPriority:
+    """Let active waterfall requests and follow-up bands go first."""
+
+    def __init__(self) -> None:
+        self._idle = threading.Condition()
+        self._active = 0
+        self._resume = 0.0
+        self._stopped = False
+
+    @contextmanager
+    def interactive(self) -> Iterator[None]:
+        with self._idle:
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._idle:
+                self._active -= 1
+                # Bridge the network gap before the next band arrives.
+                self._resume = time.monotonic() + 2.0
+                self._idle.notify_all()
+
+    def wait(self) -> bool:
+        with self._idle:
+            while not self._stopped:
+                delay = self._resume - time.monotonic()
+                if not self._active and delay <= 0:
+                    return True
+                with profiling.span("preload yield"):
+                    self._idle.wait(None if self._active else delay)
+            return False
+
+    def check_idle(self) -> None:
+        # Called inside the recipe lock. Waiting here could deadlock the
+        # request that made us yield.
+        with self._idle:
+            if self._stopped or self._active or time.monotonic() < self._resume:
+                profiling.count("preload_deferrals")
+                raise _PreloadDeferredError
+
+    def stop(self) -> None:
+        with self._idle:
+            self._stopped = True
+            self._idle.notify_all()
+
+
+def _accepts_gzip(request: Request) -> bool:
+    for entry in request.headers.get("accept-encoding", "").lower().split(","):
+        encoding, _, quality = entry.partition(";")
+        if encoding.strip() == "gzip":
+            if not quality:
+                return True
+            try:
+                return float(quality.strip().removeprefix("q=")) > 0
+            except ValueError:
+                return False
+    return False
 
 
 class FlagRequest(BaseModel):
@@ -107,6 +174,7 @@ def app_from_env() -> FastAPI:
         batch_baselines=int(os.environ.get(ENV_BATCH, 32)),
         scan_concurrency=int(os.environ.get(ENV_CONCURRENCY, 2)),
         preload=bool(os.environ.get(ENV_PRELOAD)),
+        overview_bins=int(os.environ.get(ENV_OVERVIEW_BINS, 0)),
     )
 
 
@@ -122,6 +190,7 @@ def create_app(
     batch_baselines: int = 32,
     scan_concurrency: int = 2,
     preload: bool = False,
+    overview_bins: int = 0,
 ) -> FastAPI:
     """Build the app around one chi-squared dataset.
 
@@ -143,6 +212,7 @@ def create_app(
             that (on a large MS, the better part of a minute).
         batch_baselines: Maximum number of baselines to read per cache miss.
         scan_concurrency: Simultaneous scan reads across all waterfall panels.
+        overview_bins: Target bin count across visible scans. Zero uses screen resolution.
         preload: Fill one batch per scan in the background for the first selection.
         cache_bytes: Maximum bytes of waterfall planes retained by this server. Zero disables retention.
 
@@ -159,6 +229,7 @@ def create_app(
         ms_path = str(ms) if ms is not None else str(store.attrs(*first)["ms"])
         recorded = sorted({store.attrs(*key).get("gtable", "") for key in store.scans} - {""})
     app = FastAPI(title="surfvis")
+    priority = _PreloadPriority()
     app.state.store = store
     app.state.plane_cache = msdata.PlaneCache(cache_bytes, batch_baselines, scan_concurrency)
     app.add_middleware(profiling.ProfileMiddleware)
@@ -417,6 +488,7 @@ def create_app(
         }
 
     @app.get("/waterfall", response_class=HTMLResponse)
+    @priority.interactive()
     @profiling.cprofiled
     def waterfall(
         request: Request,
@@ -523,6 +595,7 @@ def create_app(
                 "overview": overview,
                 "layout": layout,
                 "scan_concurrency": scan_concurrency,
+                "overview_bins": overview_bins,
                 "scans": scans,
                 "wf_scan": wf_scan,
                 "flagging": flagger is not None and not overview,
@@ -544,6 +617,7 @@ def create_app(
         )
 
     @app.get("/waterfall.png")
+    @priority.interactive()
     @profiling.cprofiled
     def waterfall_png(
         field: int = Query(...),
@@ -573,6 +647,7 @@ def create_app(
                 name1=name1,
                 name2=name2,
                 rect=None,
+                cache=app.state.plane_cache,
                 **settings,
             )
         except (KeyError, ValueError, FileNotFoundError) as exc:
@@ -582,6 +657,7 @@ def create_app(
         return Response(png, media_type="image/png")
 
     @app.get("/waterfall.bin")
+    @priority.interactive()
     @profiling.cprofiled
     def waterfall_bin(
         request: Request,
@@ -632,52 +708,49 @@ def create_app(
                 profiling.count("cancelled_reads")
                 raise HTTPException(status_code=499, detail="Waterfall request cancelled")
 
-        def read_plane(version: str) -> msdata.Waterfall:
-            return msdata.cached_plane(
+        cache = app.state.plane_cache
+        try:
+            bare = msdata.cached_plane(
                 ms_path,
                 field,
                 spw,
                 scan,
                 name1,
                 name2,
-                cache=app.state.plane_cache,
+                cache=cache,
                 ranked_pairs=matrix.ranked_pairs if batch_baselines > 1 and cache_bytes and name1 != name2 else None,
                 scan_count=len(store.scan_numbers(field, spw)),
-                flagversion=version,
+                flagversion=msdata.NO_FLAGS,
                 check_active=check_active,
                 **settings,
             )
-
-        try:
-            wf = read_plane(flagversion)
+            ntime, nchan = bare.plane.shape
+            profiling.count("plane_cells", ntime * nchan)
+            t0, t1 = max(t0, 0), min(ntime if t1 is None else t1, ntime)
+            c0, c1 = max(c0, 0), min(nchan if c1 is None else c1, nchan)
+            if t0 >= t1 or c0 >= c1:
+                raise HTTPException(status_code=400, detail=f"Empty window: slots {t0}-{t1}, channels {c0}-{c1}")
+            # Only the initial live scale needs flags outside the requested window.
+            window = (slice(t0, t1), slice(c0, c1)) if quantity in bare.limits or flagversion else None
+            wf = cache.overlay(ms_path, bare, flagversion, check_active, window)
+            if quantity not in wf.limits:  # cached with the plane; colours do not move on zoom
+                with profiling.span("colour_limits"):
+                    # One scale per plane, from FLAG as it is when the plane is first
+                    # drawn: every flag version, "none" and later edits share it, so
+                    # switching flags never rescales. When FLAG leaves nothing to scale
+                    # by, it comes from the data with no flags at all.
+                    basis = cache.overlay(ms_path, bare, "", check_active) if flagversion else wf
+                    if not (~basis.flags & np.isfinite(basis.plane)).any():
+                        basis = bare
+                    wf.limits.setdefault(quantity, planes.colour_limits(basis.plane, basis.flags, quantity))
         except (KeyError, IndexError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-        ntime, nchan = wf.plane.shape
-        profiling.count("plane_cells", ntime * nchan)
-        t0, t1 = max(t0, 0), min(ntime if t1 is None else t1, ntime)
-        c0, c1 = max(c0, 0), min(nchan if c1 is None else c1, nchan)
-        if t0 >= t1 or c0 >= c1:
-            raise HTTPException(status_code=400, detail=f"Empty window: slots {t0}-{t1}, channels {c0}-{c1}")
         cap = planes.MAX_BINS
         with profiling.span("reduce_block"):
             block = planes.reduce_block(
                 wf.plane, wf.flags, quantity, t0, t1, c0, c1, min(max(max_t, 1), cap), min(max(max_c, 1), cap)
             )
         profiling.count("output_bins", block.values.size)
-        if quantity not in wf.limits:  # cached with the plane; colours do not move on zoom
-            with profiling.span("colour_limits"):
-                # One scale per plane, from FLAG as it is when the plane is first
-                # drawn: every flag version, "none" and later edits share it, so
-                # switching flags never rescales. When FLAG leaves nothing to scale
-                # by, it comes from the data with no flags at all.
-                def plane_with(version: str) -> msdata.Waterfall:
-                    return wf if version == flagversion else read_plane(version)
-
-                basis = plane_with("")
-                if not (~basis.flags & np.isfinite(basis.plane)).any():
-                    basis = plane_with(msdata.NO_FLAGS)
-                wf.limits[quantity] = planes.colour_limits(basis.plane, basis.flags, quantity)
         vmin, vmax = wf.limits[quantity]
         if wf.antenna1 == wf.antenna2:
             baseline = f"{wf.antenna1} auto"
@@ -706,11 +779,16 @@ def create_app(
             header["freqs"] = [float(x) for x in wf.freqs] if wf.freqs is not None else None
         with profiling.span("encode"):
             body = planes.encode(header, block)
-        return Response(
-            body,
-            media_type="application/octet-stream",
-            headers={"Cache-Control": "no-store"},
-        )
+        profiling.count("block_bytes", len(body))
+        headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+        if len(body) >= 1024 and _accepts_gzip(request):
+            with profiling.span("gzip"):
+                compressed = gzip.compress(body, compresslevel=1)
+            if len(compressed) < len(body):
+                body = compressed
+                headers["Content-Encoding"] = "gzip"
+        profiling.count("transfer_bytes", len(body))
+        return Response(body, media_type="application/octet-stream", headers=headers)
 
     flagger = Flagger(ms_path) if allow_flagging else None
     if flagger is not None:
@@ -906,6 +984,7 @@ def create_app(
         so none starts after. Reads are left to die with the process.
         """
         stopping.set()
+        priority.stop()
         _hold(zarr_lock, "a recompute's write to the zarr")
         if flagger is not None:
             _hold(flagger._lock, "a flag write")
@@ -944,28 +1023,35 @@ def create_app(
                 return
             try:
                 with profiling.activity("preload", field=field, spw=spw, scan=scan):
+                    if not priority.wait():
+                        return
                     pair = msdata.first_present_pair(ms_path, field, spw, scan, pairs)
-                    if not pair or stopping.is_set():
+                    if not pair:
                         continue
-                    try:
-                        msdata.cached_plane(
-                            ms_path,
-                            field,
-                            spw,
-                            scan,
-                            *pair,
-                            product,
-                            settings["column"],
-                            settings["model"],
-                            settings["gtable"],
-                            flagversion=msdata.NO_FLAGS,
-                            cache=app.state.plane_cache,
-                            ranked_pairs=pairs,
-                            scan_count=len(scans),
-                            preload=True,
-                        )
-                    except msdata.PreloadSkippedError:
-                        continue
+                    while priority.wait():
+                        try:
+                            msdata.cached_plane(
+                                ms_path,
+                                field,
+                                spw,
+                                scan,
+                                *pair,
+                                product,
+                                settings["column"],
+                                settings["model"],
+                                settings["gtable"],
+                                flagversion=msdata.NO_FLAGS,
+                                cache=app.state.plane_cache,
+                                ranked_pairs=pairs,
+                                scan_count=len(scans),
+                                preload=True,
+                                check_active=priority.check_idle,
+                            )
+                        except _PreloadDeferredError:
+                            continue
+                        except msdata.PreloadSkippedError:
+                            break
+                        break
             except Exception as exc:  # noqa: BLE001 - a missing scan must not stop the pass
                 print(f"surfvis: cannot preload scan {scan}: {exc}", file=sys.stderr, flush=True)
 

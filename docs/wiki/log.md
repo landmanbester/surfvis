@@ -2,11 +2,15 @@
 type: log
 title: Wiki changelog
 description: Chronological record of what changed in the wiki and why.
-timestamp: 2026-12-17
-last_verified_commit: c51f826
+timestamp: 2026-12-18
+last_verified_commit: 32438ab
 ---
 
 # Wiki changelog
+
+## 2026-12-18 — Remote waterfalls (verified at `32438ab`)
+
+Updated [web-app.md](web-app.md) for optional overview bin limits, compressed blocks, windowed live flag reads, reader and writer coordination, preload priority and profiling.
 
 ## 2026-12-17 — Waterfall batches (verified at `c51f826`)
 

@@ -98,7 +98,7 @@ export async function mount(root) {
     if (server) {
       const decoded = performance.now();
       block.timing = {
-        scan: band.scan, bytes: buffer.byteLength, server: Number(server[1]),
+        scan: band.scan, bytes: buffer.byteLength, transfer: Number(res.headers.get("Content-Length")), server: Number(server[1]),
         toHeaders: headers - start, body: received - headers, decode: decoded - received, decoded,
       };
     }
@@ -286,7 +286,7 @@ export async function mount(root) {
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
-    const jobs = visibleBands(bands, req, reference);
+    const jobs = visibleBands(bands, req, reference, Number(root.dataset.overviewBins));
     const started = performance.now();
     for (const band of bands) {
       // Invalidate the pixels AND the signature before starting a post-edit

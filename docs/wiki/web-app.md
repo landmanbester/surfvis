@@ -3,8 +3,8 @@ type: reference
 title: Chi-squared browser
 description: How surfvis serve links surfchi2 output to on-demand baseline waterfalls, the waterfall's correction / Stokes / flag-version controls, and the xarray-ms facts it depends on.
 tags: [web, fastapi, htmx, xarray-ms, zarr]
-timestamp: 2026-12-17
-last_verified_commit: c51f826
+timestamp: 2026-12-18
+last_verified_commit: 32438ab
 ---
 
 # Chi-squared browser
@@ -643,7 +643,9 @@ and records HTTP 499.
 - For a new baseline, compare `open_partition`, `open_partition: wait`,
   the column reads, masking, product formation, reduction and encoding.
   On hits, look at the separate arcae table and FLAG/FLAG_ROW timings.
-  The self time of `live flags` includes waiting for the writer lock.
+  `flag writer wait` times admission to the live overlay, `flag read slot`
+  times the concurrency limit, and `preload yield` measures time spent
+  giving interactive waterfall requests priority.
 - Counters include plane hits, misses, evictions and bypasses (over budget
   or disabled). Byte counts describe the arrays returned and the response
   body. Physical disk reads can be much larger due to MS tiling.
@@ -653,7 +655,9 @@ and records HTTP 499.
   `decode` parses it, `waitForOrder` measures waiting for earlier bands
   after decoding and `render` covers canvas commands up to the
   return from drawing. `elapsed` starts with the current batch of visible
-  bands. Browser measurements stay in the console.
+  bands. `transfer` reports the response Content-Length and `bytes` the
+  decoded length. The server counts these as `transfer_bytes` and
+  `block_bytes` across waterfall requests. Browser measurements stay in the console.
 
 Requests are only printed when they finish, so a watchdog thread reports any
 request running longer than `STUCK` (10 s), every 10 s, with the spans it is
@@ -802,6 +806,12 @@ is ambiguous and rejected.
   fractions. The header includes `scan`, `missing_slots` and a `data_stamp`
   for the MS generation and gain table modification time. `meta=true`
   still supplies times and frequencies for other callers.
+- `--overview-bins` sets a target across the visible bands. Zero (default)
+  and views containing just one band use the original screen resolution.
+  For larger overviews the widget scales the time and channel budgets down
+  together, with at least one bin per scan. The usual peak, circular mean
+  and flag fraction rules still apply. The server negotiates gzip for
+  binary blocks of at least 1 KiB and sends the smaller representation.
 - The canvas pipelines up to `--scan-concurrency` visible band requests
   (default 2, range 1–6). Each worker takes its next job as soon as a
   fetch finishes. `readBands` yields results in selection order,
@@ -816,7 +826,8 @@ is ambiguous and rejected.
 - Wheel zoom follows the cursor on the chosen axes. Shift-drag or middle-drag
   pans. Reset view or `0` restores full extent. The viewport survives baseline
   changes, separately for the overview and individual scans. After 150 ms of
-  rest the widget requests visible blocks at screen resolution. A new batch
+  rest the widget requests visible blocks at screen resolution subject to
+  the optional multi-scan bin budget. A new batch
   or panel aborts old fetches and drops queued reads. The server checks
   for a disconnect after waiting on a batch or a read slot. An MS read already
   running in a server thread can still finish.
@@ -917,9 +928,14 @@ the MS's generation (bumped by `_generation` when the storage fingerprint moves 
 reason other than our own flag write), the gain term's mtime, and the baseline and
 settings (field, spw, scan, antennas, product, column, model, gtable). **FLAG is
 not in the entry.** The entry's flags are only what the data implies (grid gaps,
-gain flags). The live overlay reads FLAG and FLAG_ROW together under the
-writer lock so an edit or rollback cannot interleave with the read. A
-saved flag version bypasses that lock. Selecting no overlay skips the read.
+gain flags). Independent live overlays read FLAG and FLAG_ROW concurrently.
+A writer prevents admission of new live readers and waits for existing
+ones to finish before writing or rolling back. Generation checks can
+proceed during reads. A saved flag version bypasses the writer lock.
+The canvas and PNG routes share a separate `--scan-concurrency` allowance for flag reads.
+Arcae reads only required correlations unless reversed rows require a
+permutation. After the initial full live colour scale, zoomed windows
+read just their rows and channels. Saved versions only need that window. Selecting no overlay skips the read.
 That is exact: `products.form` flags a product wherever any correlation it
 reads is flagged, and the plane's values do not depend on flags. The key sorts the two antenna names while the data follows xarray-ms's order, so
 the two mirrored cells of the heatmap share an entry: keyed on the clicked
@@ -960,14 +976,20 @@ caches. Unused prefetched planes have a separate eviction queue and move
 to the ordinary LRU on first use. A viewed plane always takes priority.
 Overlapping misses for one scan and recipe share a lock and recheck the
 cache after waiting. A server-wide semaphore bounds concurrent miss reads
-across panels. Hits bypass this queue and still use the live FLAG lock.
+across panels. Hits bypass this queue and use the separate flag read allowance.
 
 `--preload` starts a daemon thread for one pass across scans, using
 the first field and spectral window, the first product common to all scans,
 the pooled matrix ranking and its recorded recipe. The row map filters
 out pairs absent from each scan before picking its batch. It shares the same
 read limit and cache with interactive requests and skips the flag overlay.
-A scan error is reported and the pass continues. Shutdown stops the pass
+Before opening each partition and before loading its planes, the preloader
+waits for active waterfall requests to finish and a two-second quiet period
+for follow-up bands. It checks again at read admission. A new request
+causes the preloader to release its slot and recipe lock before retrying
+(`preload_deferrals`). An in-flight native read runs to completion.
+A scan error is reported and the pass continues. Shutdown wakes any idle
+preloader and stops the pass
 between scans. In-progress reads use the same process exit path as other
 waterfall reads. No separate reader process is started.
 

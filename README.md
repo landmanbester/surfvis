@@ -185,6 +185,7 @@ Useful flags:
 | `--cache-gib` | `0.5` | Waterfall plane cache limit in GiB per server. Fractional sizes work. Use `0` to disable it. |
 | `--batch-baselines` | `32` | Maximum baselines per scan read, including the one you clicked. Set to `1` to turn off batching. |
 | `--scan-concurrency` | `2` | Scans to request together in the overview and maximum simultaneous cache misses being read across sessions. Range 1–6. |
+| `--overview-bins` | `0` | Target total bins across visible scans on a slow link. Zero uses screen resolution. |
 | `--preload` | off | Start reading one batch of high χ² baselines per scan when the server starts. |
 | `--allow-flagging` | off | Let the browser write FLAG (see below). |
 | `--reload` | off | Development only. |
@@ -209,10 +210,19 @@ surfvis serve --data /data/chi2.zarr --cache-gib 32 \
 
 `--preload` makes a single background pass using the **all-scans**
 ranking for the first field, spectral window and first common product,
-with the original heatmap recipe. You can browse during the pass.
+with the original heatmap recipe. Waterfall requests take priority. A scan
+read already in progress finishes, then the preloader waits until the
+waterfall has been idle for two seconds.
 It can take minutes and uses disk bandwidth. Leave it off to load only
 scans you visit. For storage that slows down with simultaneous reads,
 try `--scan-concurrency 1`.
+
+Over a slow SSH connection, add `--overview-bins 100000`. The browser
+reduces time and frequency resolution when several scans are visible.
+Amplitude bins keep peaks, and the hover readout shows the bin size.
+Zoom into one scan or open it to restore screen resolution. The setting
+leaves the underlying data and flagging coordinates unchanged. Waterfall
+blocks also use lossless gzip when the client supports it and it saves bytes.
 
 The cache grows on demand and is shared across sessions. It discards
 unused prefetched planes before evicting the least recently viewed ones.
@@ -252,7 +262,9 @@ python -m surfvis.web.profiling /data/tmp/surfvis-run1
 Compare `/waterfall.bin (miss)` with `(hit)`. Hits reuse the complex data
 and still read the selected flags. `baselines_read` counts pairs in column
 reads, `prefetched_planes` counts speculative insertions and `prefetch_hits`
-counts first uses. `TASK preload` records startup reads separately. Concurrent
+counts first uses. Compare `block_bytes` with `transfer_bytes` for waterfall
+payloads before and after compression. `flag_bytes` counts the FLAG and
+FLAG_ROW arrays returned by arcae. `TASK preload` records startup reads separately. Concurrent
 durations can overlap. Use the browser's last `elapsed` measurement for
 wall time across the whole viewport. Check `plane_evictions` and
 `plane_bypasses` if a repeat visit misses. The slowest steps by

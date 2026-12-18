@@ -10,7 +10,7 @@ export function layoutBands(scans) {
   });
 }
 
-export function visibleBands(bands, req, reference) {
+export function visibleBands(bands, req, reference, budget = 0) {
   const jobs = [];
   for (const band of bands) {
     const t0 = Math.max(req.t0, band.start);
@@ -22,6 +22,25 @@ export function visibleBands(bands, req, reference) {
       max_t: Math.max(1, Math.ceil(pixels)),
     };
     jobs.push({ band, params });
+  }
+  // Reduce both axes for remote overviews. Once zoomed into one scan,
+  // use the ordinary screen resolution. Never drop a short scan.
+  if (budget > 0 && jobs.length > 1) {
+    const width = Math.min(req.max_c, req.c1 - req.c0);
+    const heights = jobs.map(({ params: p }) => Math.min(p.max_t, p.t1 - p.t0));
+    const height = heights.reduce((sum, n) => sum + n, 0);
+    const cells = width * height;
+    if (cells > budget) {
+      // Reserve a row per scan even for a one-channel window.
+      const scale = Math.min(Math.sqrt(budget / cells), Math.max(0, budget - jobs.length) / height);
+      const rows = heights.map(h => Math.max(1, Math.floor(h * scale)));
+      const count = rows.reduce((sum, n) => sum + n, 0);
+      const cols = Math.max(1, Math.min(width, Math.floor(budget / count)));
+      jobs.forEach(({ params }, i) => {
+        params.max_t = rows[i];
+        params.max_c = cols;
+      });
+    }
   }
   const first = jobs.findIndex(({ band }) => band.scan === reference);
   if (first > 0) jobs.unshift(...jobs.splice(first, 1));

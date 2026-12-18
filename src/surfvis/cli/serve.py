@@ -94,6 +94,15 @@ def serve(
             rich_help_panel="Server",
         ),
     ] = 2,
+    overview_bins: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="Target total bins for multi-scan waterfalls on slow links. Use 0 for screen resolution. "
+            "Single-scan views always use screen resolution.",
+            rich_help_panel="Server",
+        ),
+    ] = 0,
     preload: Annotated[
         bool,
         typer.Option(
@@ -154,6 +163,7 @@ def serve(
             batch_baselines=batch_baselines,
             scan_concurrency=scan_concurrency,
             preload=preload,
+            overview_bins=overview_bins,
             cprofile=cprofile,
         )
         server.run(app, host=host, port=port)  # exits the process
@@ -174,6 +184,7 @@ def serve(
     os.environ[web_app.ENV_CACHE_BYTES] = str(cache_bytes)
     os.environ[web_app.ENV_BATCH] = str(batch_baselines)
     os.environ[web_app.ENV_CONCURRENCY] = str(scan_concurrency)
+    os.environ[web_app.ENV_OVERVIEW_BINS] = str(overview_bins)
     os.environ[web_app.ENV_PRELOAD] = "1" if preload else ""
     uvicorn.run(
         "surfvis.web.app:app_from_env",

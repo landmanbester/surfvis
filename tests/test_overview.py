@@ -157,6 +157,11 @@ def test_row_map_handles_gaps_reversals_and_flag_row(tmp_path: Path) -> None:
     assert bare.missing_slots == wf.missing_slots == (2,)
     assert bare.plane is wf.plane
     assert bare.flags[2].all() and bare.flags.sum() == 32
+    cache = msdata.PlaneCache(0)
+    for window in [(slice(1, 5), slice(1, 4)), (slice(2, 3), slice(5, 9)), (slice(4, 5), slice(2, 3))]:
+        zoom = cache.overlay(ms, bare, "", None, window)
+        np.testing.assert_array_equal(zoom.flags[window], expected[window])
+    assert bare.flags.sum() == 32
 
 
 @needs_web
@@ -367,7 +372,7 @@ def test_profile_cached_drilldown(chi2_zarr: dict, profile_dir: Path, monkeypatc
         with TestClient(create_app(chi2_zarr["zarr"], profile=out, cprofile=False)) as client:
             assert msdata.warm(ms, 0, 0, 1).result(timeout=30)
             url = "/waterfall.bin?field=0&spw=0&scan=all&c=XX&p=1&q=5&band=1"
-            for window in ("&max_t=2", "&t1=3"):
+            for window in ("&max_t=2", "&t0=2&t1=5&c0=3&c1=9"):
                 assert client.get(url + window).status_code == 200
     finally:
         profiling.enable(None)
@@ -378,8 +383,8 @@ def test_profile_cached_drilldown(chi2_zarr: dict, profile_dir: Path, monkeypatc
     assert not first["cprofile"] and first["counters"]["plane_misses"] == 1
     assert first["counters"]["visibility_bytes"] > 0
     assert "visibility_bytes" not in zoom["counters"]
-    assert zoom["counters"]["plane_hits"] == 1 and zoom["counters"]["flag_bytes"] > 0
-    assert zoom["counters"]["output_bins"] == 3 * 32
+    assert zoom["counters"]["plane_hits"] == 1 and zoom["counters"]["flag_bytes"] == 3 * (6 + 1)
+    assert zoom["counters"]["output_bins"] == 3 * 6
     assert {"arcae: FLAG", "arcae: FLAG_ROW"} <= {s["name"] for s in zoom["spans"]}
     summary = profiling.summarise(out)
     assert "GET /waterfall.bin (hit)" in summary and "GET /waterfall.bin (miss)" in summary
